@@ -2,8 +2,8 @@
   "branches": [
     "main",
     {
-      "name": "releases/+([0-9]).+([0-9]).x",
-      "range": "${name.replace('releases/', '')}"
+      "name": "releases/3.2.x-zero-addresses-20261130",
+      "prerelease": "zero-addresses"
     }
   ],
   "plugins": [

@@ -29,6 +29,7 @@ env:
 
 jobs:
   release:
+    if: ${{ inputs.dry_run }}
     runs-on: ubuntu-latest
     # Holds PROGRAM_KEYPAIR_SECRET; anyone with it can claim a release's program addresses.
     environment: release
