@@ -30,7 +30,7 @@ Use `gh ruleset list --repo eco/eco-routes-svm` and `gh api repos/eco/eco-routes
 
 ## 1. Establish source and version
 
-- Record the full source SHA, branch, reachable version tags, and releasable conventional commits. Use full history. `main` and `releases/<major>.<minor>.x` are configured release branches; maintenance ranges constrain their versions.
+- Record the full source SHA, branch, reachable version tags, and releasable conventional commits. Use full history. Dispatch on `main` for a new line or a patch before an exact `releases/X.Y.x` branch exists. Dispatch on `releases/X.Y.x` for patches only, with a reachable tag on that line. See [Release branches](../../README.md#release-branches) for early cuts and one-time backports or ancestry sync.
 - Semantic-release computes the version: `feat:` → minor, `fix:` → patch, breaking changes → major; docs/chore-only history may produce no release. Do not bump Cargo package versions, invent a version override, add synthetic tags, or repair ancestry automatically.
 - Distinguish `v<version>` (release/source commit) from `deploy/v<version>` (its direct child with real `declare_id!` values). Verify parent, tree diff, and addresses, not merely tag names or release `targetCommitish`. Normal deploy-tag changes are only the production `declare_id!` lines. Neither that child nor its placeholder-dependent test goldens belongs on `main`.
 - Check the selected source's reachability from the intended release branch and semantic baseline. Historical tags can contain production IDs or diverge from normal ancestry; diagnose that evidence through the reference instead of automatically moving tags or switching to a manual release.
@@ -84,7 +84,7 @@ Only with publication authorization covering the exact branch and predicted vers
 gh workflow run release.yml --repo eco/eco-routes-svm --ref "$WORKFLOW_REF" -f dry_run=false
 ```
 
-The workflow pushes the deploy tag before semantic-release publishes `v<version>` and assets, then creates `releases/<major>.<minor>.x`. Report each outcome separately; workflow success alone is not artifact proof. Do not manually publish beside a running workflow. Do not automatically modify tags, assets, history, or maintenance branches after failure.
+The workflow pushes the deploy tag before semantic-release publishes `v<version>` and assets. After `main` publishes a new line, it creates only the superseded line's branch at the prior published source tag, if absent. Report each applicable outcome separately; workflow success alone is not artifact proof. Do not manually publish beside a running workflow. Do not automatically modify tags, assets, history, or maintenance branches after failure.
 
 ## 4. Validate published deliverable
 

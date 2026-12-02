@@ -1,13 +1,8 @@
 {
-  "branches": [
-    "main",
-    {
-      "name": "releases/+([0-9]).+([0-9]).x",
-      "range": "${name.replace('releases/', '')}"
-    }
-  ],
+  "branches": ["main"],
   "plugins": [
     "@semantic-release/commit-analyzer",
+    "./scripts/release-policy.mjs",
     "@semantic-release/release-notes-generator",
     [
       "@semantic-release/github",

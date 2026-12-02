@@ -1,0 +1,89 @@
+import { execFileSync } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+
+const maintenance = /^releases\/((?:0|[1-9]\d*)\.(?:0|[1-9]\d*))\.x$/;
+const stableVersion = /^((?:0|[1-9]\d*)\.(?:0|[1-9]\d*))\.(0|[1-9]\d*)$/;
+
+export function verifyRelease(_config, { cwd, branch, lastRelease, nextRelease, env }) {
+  const baseline = lastRelease.version ?? '';
+  const { version } = nextRelease;
+
+  if (env.PLANNED_VERSION !== undefined && (version !== env.PLANNED_VERSION || baseline !== env.PLANNED_BASELINE)) {
+    throw new Error(`Release ${baseline || '(first release)'} -> ${version} differs from the build plan`);
+  }
+
+  const next = version.match(stableVersion);
+  const previous = baseline.match(stableVersion);
+  const maintenanceLine = branch.name.match(maintenance)?.[1];
+  const isPatch = previous && next && previous[1] === next[1] && BigInt(next[2]) === BigInt(previous[2]) + 1n;
+
+  if (branch.name !== 'main' && !(maintenanceLine && isPatch && next[1] === maintenanceLine)) {
+    throw new Error(`${branch.name} requires a patch on its own line from a reachable version tag; got ${baseline || '(no tag)'} -> ${version}`);
+  }
+
+  if (branch.name === 'main' && isPatch && remoteRef(cwd, `refs/heads/releases/${next[1]}.x`)) {
+    throw new Error(`releases/${next[1]}.x owns patches for ${next[1]}; release there or advance main to a new line`);
+  }
+
+  if (remoteRef(cwd, `refs/tags/v${version}`)) {
+    throw new Error(`Version tag v${version} already exists`);
+  }
+}
+
+export function previousLine(cwd, branch, version, baseline) {
+  if (branch !== 'main' || !baseline || version.match(stableVersion)[1] === baseline.match(stableVersion)[1]) {
+    return;
+  }
+
+  const ref = `refs/heads/releases/${baseline.match(stableVersion)[1]}.x`;
+
+  if (remoteRef(cwd, ref)) return;
+
+  const sha = execFileSync('git', ['rev-parse', '--verify', `refs/tags/v${baseline}^{commit}`], { cwd, encoding: 'utf8' }).trim();
+  return { ref, sha };
+}
+
+function remoteRef(cwd, ref) {
+  const refs = execFileSync('git', ['ls-remote', '--refs', 'origin', ref], { cwd, encoding: 'utf8' });
+
+  return refs.split('\n').find((line) => line.split('\t')[1] === ref)?.split('\t')[0];
+}
+
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  const [command, ref, version, baseline] = process.argv.slice(2);
+  const name = ref.replace(/^refs\/heads\//, '');
+
+  if (ref !== `refs/heads/${name}` || (name !== 'main' && !maintenance.test(name))) {
+    throw new Error(`Release must run from main or an exact releases/X.Y.x branch; got ${ref}`);
+  }
+
+  switch (command) {
+    case 'branches':
+      writeFileSync(process.env.GITHUB_OUTPUT, `branches=${JSON.stringify([name])}\n`, { flag: 'a' });
+      break;
+    case 'verify':
+      verifyRelease({}, {
+        cwd: process.cwd(), branch: { name }, lastRelease: { version: baseline }, nextRelease: { version }, env: {},
+      });
+      break;
+    case 'previous-line': {
+      const line = previousLine(process.cwd(), name, version, baseline);
+      if (line) {
+        const published = execFileSync('gh', [
+          'release', 'view', `v${baseline}`, '--repo', process.env.GITHUB_REPOSITORY,
+          '--json', 'isDraft,isPrerelease', '--jq', '(.isDraft or .isPrerelease) | not',
+        ], { encoding: 'utf8' }).trim();
+
+        if (published !== 'true') {
+          throw new Error(`Cannot freeze the prior line: v${baseline} is not a published stable release`);
+        }
+
+        console.log(JSON.stringify(line));
+      }
+      break;
+    }
+    default:
+      throw new Error(`Unknown release policy command: ${command}`);
+  }
+}

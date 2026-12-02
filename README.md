@@ -642,6 +642,13 @@ The installer resolves `$ECO_GIT_ROOT/eco-routes-svm`; an existing differently n
 
 Releases are published via the manual `Release` GitHub Actions workflow (`.github/workflows/release.yml`) — there is **no auto-release on push to `main`**. To cut a release, open the Actions tab on GitHub, click **Run workflow** and untick **dry_run**. A dry run (the default) computes the version, derives the program IDs and builds every asset, but publishes nothing: no release, tags or branches. Either way the run summary shows the version and each program's address, and a dry run uploads the would-be assets (`.so` files, IDLs and `program-ids.json`; no script or keypairs) as a workflow artifact. A dry run uses the same secret, so it needs the same `release` environment approval, and its addresses are exactly what a real release from that commit and unchanged secret would publish.
 
+### Release branches
+
+- Dispatch on `main` for the next minor or major. `main` can also patch its last tagged line until the exact `releases/X.Y.x` branch exists.
+- For an early hotfix, create `releases/X.Y.x` at the latest published `vX.Y.Z` source tag, not `deploy/vX.Y.Z`. Merge only fixes through PRs, dispatch on that branch, and forward-port fixes to `main`. The branch must reach a tag on its own line; feature and breaking bumps are refused.
+- After `main` publishes a new line, the workflow creates the prior line's branch at its previous published source tag if absent. It never moves an existing branch. First releases, patches, and maintenance releases create no branch.
+- Older branches use their own workflow at dispatch. Before the first hotfix, backport the release workflow, `.releaserc.json`, and `scripts/release-policy.mjs` via a reviewed non-releasing `ci:` commit. If the latest published source tag is missing from the branch's ancestry, merge it through a reviewed PR. Do not reset the branch or move the tag.
+
 ### What gets published
 
 Each release attaches every production program's bytecode (the verifiable build, from `solana-verify build` in the pinned image) and IDL, built once per cluster, as downloadable assets on the GitHub Release:
@@ -862,12 +869,6 @@ git push origin v0.1.0
 ```
 
 Subsequent releases bump from that tag based on commits.
-
-### Maintenance branches
-
-After every successful release, the workflow automatically pushes a `releases/<major>.<minor>.x` branch (e.g. `releases/1.2.x`) pointing at the new tag. To back-port a patch onto an older minor line, check that branch out, cherry-pick or commit the fix, push, then re-run the Release workflow from the Actions UI with the **Use workflow from** branch selector set to `releases/<major>.<minor>.x`.
-
-semantic-release scopes the version bump to that line (so a `fix:` on `releases/1.2.x` produces `v1.2.1`, never `v1.3.x`).
 
 ## Contributing
 
