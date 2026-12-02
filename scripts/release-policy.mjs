@@ -59,20 +59,30 @@ function previousLine(cwd, branch, version, baseline) {
 
   const tags = execFileSync('gh', [
     'api', '--paginate', `repos/${process.env.GITHUB_REPOSITORY}/releases?per_page=100`,
-    '--jq', `.[] | select(.draft == false and .prerelease == false) | .tag_name | select(startswith("v${line}."))`,
+    '--jq', '.[] | select(.draft == false and .prerelease == false) | .tag_name',
   ], { cwd, encoding: 'utf8' });
   let latestPatch = -1n;
+  let hasPublishedStableRelease = false;
 
   for (const tag of tags.split('\n')) {
     const published = tag.startsWith('v') && tag.slice(1).match(stableVersion);
 
-    if (!published || published[1] !== line) continue;
+    if (!published) continue;
+    hasPublishedStableRelease = true;
+    if (published[1] !== line) continue;
 
     const patch = BigInt(published[2]);
     if (patch > latestPatch) latestPatch = patch;
   }
 
-  if (latestPatch < 0n) return;
+  if (latestPatch < 0n) {
+    if (baseline === '0.1.0' && !hasPublishedStableRelease) {
+      console.error('::notice::v0.1.0 is a bootstrap tag, not a published release; no maintenance branch is needed.');
+      return;
+    }
+
+    throw new Error(`No published stable release for ${ref.slice('refs/heads/'.length)}; cannot freeze the previous line`);
+  }
 
   const tagRef = `refs/tags/v${line}.${latestPatch}`;
   execFileSync('git', ['fetch', '--quiet', '--no-tags', 'origin', tagRef], { cwd });

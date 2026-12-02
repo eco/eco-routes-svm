@@ -55,7 +55,7 @@ jobs:
 
       - name: Compute next version (dry run)
         id: dry
-        uses: cycjimmy/semantic-release-action@v8
+        uses: cycjimmy/semantic-release-action@ad51787758d9654d5a75150a89a6fa9b3ccef95e # v8.1.4
         with:
           branches: ${{ steps.branch.outputs.branches }}
           dry_run: true
@@ -73,7 +73,13 @@ jobs:
 
       - name: Summarize no release
         if: steps.dry.outputs.new_release_published != 'true'
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
+          if [ "$DRY_RUN" != true ]; then
+            echo "::error::No new release to publish. If a previous attempt pushed tags, inspect its release state before retrying."
+            exit 1
+          fi
           echo "## No release: no releasable commits since the last tag" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Setup Rust
@@ -157,6 +163,20 @@ jobs:
           done
           cp target/program-ids.json dist/program-ids.json
 
+      # Complete the freeze before publishing either tag or moving GitHub Latest.
+      - name: Freeze superseded maintenance line
+        if: steps.dry.outputs.new_release_published == 'true' && !inputs.dry_run
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.dry.outputs.new_release_version }}
+          BASELINE: ${{ steps.dry.outputs.last_release_version }}
+        run: |
+          line=$(node scripts/release-policy.mjs previous-line "$GITHUB_REF" "$VERSION" "$BASELINE")
+          if [ -z "$line" ]; then
+            exit 0
+          fi
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" --input - <<< "$line"
+
       # Verifiable builds rebuild a commit, so tag one carrying the real program IDs (public
       # keys only) on top of the release commit. main and the maintenance branch never see
       # it, and CI does not test it: the PDA goldens are pinned to the placeholder IDs. It is
@@ -214,7 +234,7 @@ jobs:
       - name: Release
         id: semantic
         if: steps.dry.outputs.new_release_published == 'true' && !inputs.dry_run
-        uses: cycjimmy/semantic-release-action@v8
+        uses: cycjimmy/semantic-release-action@ad51787758d9654d5a75150a89a6fa9b3ccef95e # v8.1.4
         with:
           branches: ${{ steps.branch.outputs.branches }}
         env:
@@ -222,24 +242,12 @@ jobs:
           PLANNED_VERSION: ${{ steps.dry.outputs.new_release_version }}
           PLANNED_BASELINE: ${{ steps.dry.outputs.last_release_version }}
 
-      - name: Freeze superseded maintenance line
+      - name: Require publication
         if: steps.dry.outputs.new_release_published == 'true' && !inputs.dry_run
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_PUBLISHED: ${{ steps.semantic.outputs.new_release_published }}
-          VERSION: ${{ steps.semantic.outputs.new_release_version }}
-          BASELINE: ${{ steps.semantic.outputs.last_release_version }}
         run: |
           if [ "$RELEASE_PUBLISHED" != true ]; then
             echo "::error::Publication did not produce the planned release"
             exit 1
-          fi
-          line=$(node scripts/release-policy.mjs previous-line "$GITHUB_REF" "$VERSION" "$BASELINE")
-          if [ -z "$line" ]; then
-            exit 0
-          fi
-          if ! gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" --input - <<< "$line"; then
-            # A manual cut may win the race. Never update its ref.
-            line=$(node scripts/release-policy.mjs previous-line "$GITHUB_REF" "$VERSION" "$BASELINE")
-            test -z "$line"
           fi

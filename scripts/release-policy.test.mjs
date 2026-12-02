@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -43,6 +43,35 @@ printf "%s" "$RELEASE_PAGES" | jq -c '.[]' | jq -r 'map({draft: false, prereleas
   });
   return output ? JSON.parse(output) : undefined;
 }
+
+const workflow = readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8');
+
+test('a real dispatch with nothing to publish fails, but a dry run reports no release', (t) => {
+  const { cwd } = fixture(t);
+  const summary = join(cwd, 'summary');
+  const script = workflow.split('\n      - name: Summarize no release\n')[1].split('\n      - name:')[0]
+    .split('\n        run: |\n')[1];
+  const run = (dryRun) => spawnSync('bash', ['-eo', 'pipefail', '-c', script], {
+    cwd, encoding: 'utf8', env: { ...process.env, DRY_RUN: dryRun, GITHUB_STEP_SUMMARY: summary },
+  });
+  const real = run('false');
+  assert.equal(real.status, 1);
+  assert.match(real.stdout, /No new release to publish/);
+  assert.equal(run('true').status, 0);
+  assert.match(readFileSync(summary, 'utf8'), /No release/);
+});
+
+test('publication freezes the previous line before writing either tag', () => {
+  const freeze = workflow.indexOf('\n      - name: Freeze superseded maintenance line\n');
+  assert.ok(freeze >= 0 && freeze < workflow.indexOf('\n      - name: Tag program IDs\n'));
+});
+
+test('dry run and publish share one pinned semantic-release action', () => {
+  const actions = [...workflow.matchAll(/uses: cycjimmy\/semantic-release-action@(\S+)/g)];
+  assert.equal(actions.length, 2);
+  assert.match(actions[0][1], /^[0-9a-f]{40}$/);
+  assert.equal(actions[1][1], actions[0][1]);
+});
 
 test('only the current stable main line uses single-branch planning', (t) => {
   const { cwd, git } = fixture(t);
@@ -108,10 +137,12 @@ test('promotion freezes the numerically latest published patch, even off main', 
   assert.deepEqual(freeze(cwd, pages), { ref: 'refs/heads/releases/2.4.x', sha: latestHead });
 });
 
-test('promotion skips an unpublished bootstrap line but rejects missing published source tags', (t) => {
+test('only a fresh repository with the documented bootstrap tag may skip a tagged line', (t) => {
   const { cwd, git } = fixture(t);
   git('push', 'origin', 'HEAD:refs/tags/v0.1.0');
-  assert.equal(freeze(cwd, [[{ tag_name: 'v0.2.0' }]], 'main', '0.2.0', '0.1.0'), undefined);
+  assert.equal(freeze(cwd, [[]], 'main', '0.2.0', '0.1.0'), undefined);
+  assert.throws(() => freeze(cwd, [[{ tag_name: 'v0.2.0' }]], 'main', '0.2.0', '0.1.0'), /No published stable release for releases\/0\.1\.x/);
+  assert.throws(() => freeze(cwd, [[{ tag_name: 'v2.4.7', draft: true }]]), /No published stable release for releases\/2\.4\.x/);
   assert.throws(() => freeze(cwd, [[{ tag_name: 'v2.4.8' }]]), /couldn't find remote ref refs\/tags\/v2\.4\.8/);
   assert.throws(() => freeze(cwd, null), /API unavailable/);
 });

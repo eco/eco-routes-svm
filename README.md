@@ -646,10 +646,11 @@ Releases are published via the manual `Release` GitHub Actions workflow (`.githu
 
 - Dispatch on `main` for the next minor or major. `main` can also patch its last tagged line until the exact `releases/X.Y.x` branch exists.
 - For an early hotfix, create `releases/X.Y.x` at the latest published `vX.Y.Z` source tag, not `deploy/vX.Y.Z`. Merge only fixes through PRs, dispatch on that branch, and forward-port fixes to `main`. The branch must reach a tag on its own line; feature and breaking bumps are refused.
-- After `main` publishes a new line, the workflow creates the prior line's branch at its latest published stable source tag, even if that tag is not on `main`. It never moves an existing branch. A line with no published releases (such as a bootstrap-only line) is not frozen.
-- Older branches use their own workflow at dispatch. Before the first hotfix, backport the release policy changes (workflow logic, `.releaserc.json`, and `scripts/release-policy.mjs`) via a reviewed non-releasing `ci:` commit. Keep the older line's toolchain pins. If the latest published source tag is missing from its ancestry, merge it through a reviewed PR. Do not reset the branch or move the tag.
+- Before `main` publishes a new line, the workflow creates the previous line's missing branch at its highest published stable source tag, even if the tag is not on `main`. It never moves an existing branch. A missing stable publication or failed branch creation blocks promotion. A first release has no previous line; the documented `v0.1.0` seed also skips the freeze if no stable release has ever been published.
+- Older branches run their own workflow at dispatch. Before the first hotfix, backport the release workflow policy, `.releaserc.json`, and `scripts/release-policy.mjs` via a reviewed non-releasing `ci:` commit. Preserve the branch's toolchain pins. If the branch lacks the latest published source tag in its ancestry, stop: a squash merge cannot add that ancestry. Maintainers must first arrange a reviewed merge commit under compatible merge rules. Do not reset the branch or move the tag.
 - Do not cut maintenance branches manually while Release is active. The workflow rechecks ownership before publishing, but that check and a manual branch cut are not atomic.
-- If publication succeeds but freezing fails, a no-release retry will not repair it. With explicit authorization, verify the latest published stable source tag of the superseded line, then create only the missing maintenance branch at that tag. Never move an existing branch.
+- Older-line patches leave GitHub Latest unchanged. A hotfix on `main`'s current tagged line can become Latest.
+- If a promotion fails after freezing, leave the branch in place. It owns patches on the previous line. If a run fails after pushing version tags, inspect the tags, release and assets before retrying; a fresh dispatch cannot resume an already-tagged version.
 
 ### What gets published
 
@@ -687,9 +688,9 @@ The manual `Reproduce` workflow (`.github/workflows/reproduce.yml`) rebuilds the
 
 The secret is `PROGRAM_KEYPAIR_SECRET` (hex, at least 32 bytes, e.g. `openssl rand -hex 32`), stored in the `release` GitHub environment and the team vault. Anyone holding it can deploy at any release's addresses, and changing it moves every program. Repository settings that protect it:
 
-- the `release` environment allows only `main` (or `releases/**` too, with a ruleset restricting who may create or update those branches), requires reviewers and prevents self-review;
-- CODEOWNERS review is required for `.github/workflows/**`, `scripts/program-keypairs.mjs` and `scripts/program-salts.json`;
-- a tag ruleset forbids updating or deleting `v*` and `deploy/*`.
+- The `release` environment allows `main` and `releases/*`, requires reviewers and prevents self-review. Maintenance branches can also be created manually.
+- The branch ruleset requires reviewed PRs for updates and passing checks on the tagged source commit for branch creation. Review the workflow on the selected release branch before dispatching.
+- Before publication, verify tag-update and tag-deletion protection for `v*` and `deploy/*`.
 
 ### Deploying a release
 
@@ -857,7 +858,7 @@ Driven by [semantic-release](https://semantic-release.gitbook.io/) reading conve
 | `feat!:` or `BREAKING CHANGE:`     | major |
 | `chore:` / `docs:` / `refactor:` … | none  |
 
-If only `chore:`/`docs:` commits accumulated since the last tag, the workflow exits cleanly and creates no release.
+A dry run reports when no release is due. A real dispatch without a releasable commit fails without publishing anything.
 
 Cargo.toml `version` fields are never bumped; the canonical version is the git tag. The release writes it into each IDL's `metadata.version` after building.
 
