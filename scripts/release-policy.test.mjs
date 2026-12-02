@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -31,9 +31,9 @@ function verify(cwd, name, version, baseline = '2.4.7', env = {}) {
 
 function freeze(cwd, pages, branch = 'main', version = '2.5.0', baseline = '2.4.7') {
   writeFileSync(join(cwd, 'gh'), `#!/bin/sh
-[ "$*" = "api --paginate --slurp repos/test/repo/releases?per_page=100" ] || exit 64
+[ "$1 $2 $3 $4" = "api --paginate repos/test/repo/releases?per_page=100 --jq" ] || exit 64
 [ "$RELEASE_PAGES" != null ] || { echo "API unavailable" >&2; exit 69; }
-printf "%s" "$RELEASE_PAGES"
+printf "%s" "$RELEASE_PAGES" | jq -c '.[]' | jq -r 'map({draft: false, prerelease: false} + .) | '"$5"
 `, { mode: 0o755 });
   const output = execFileSync(process.execPath, [policy, 'previous-line', `refs/heads/${branch}`, version, baseline], {
     cwd,
@@ -43,6 +43,27 @@ printf "%s" "$RELEASE_PAGES"
   });
   return output ? JSON.parse(output) : undefined;
 }
+
+test('only the current stable main line uses single-branch planning', (t) => {
+  const { cwd, git } = fixture(t);
+  const branches = (name) => {
+    const output = join(cwd, 'output');
+    writeFileSync(output, '');
+    execFileSync(process.execPath, [policy, 'branches', `refs/heads/${name}`], {
+      cwd, env: { ...process.env, GITHUB_OUTPUT: output },
+    });
+    return JSON.parse(readFileSync(output, 'utf8').trim().split('=')[1]);
+  };
+  git('tag', 'v2.5.0-rc.1');
+  git('switch', '--detach', 'v2.4.7');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-m', 'fix: other line');
+  git('tag', 'v3.0.0');
+  assert.deepEqual(branches('main'), ['main']);
+  assert.deepEqual(branches('releases/2.4.x'), ['releases/2.4.x']);
+  assert.deepEqual(branches('releases/2.3.x'), [
+    'main', { name: 'releases/2.3.x', range: '2.3.x', channel: false },
+  ]);
+});
 
 test('main can patch until the exact maintenance ref exists, then can only advance lines', (t) => {
   const { cwd, git } = fixture(t);

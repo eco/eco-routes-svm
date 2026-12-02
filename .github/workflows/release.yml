@@ -47,8 +47,8 @@ jobs:
         with:
           node-version: 22
 
-      # A single normal release branch lets semantic-release find the reachable baseline
-      # even when main has not advanced yet. The plugin enforces maintenance ownership.
+      # The policy selects a normal branch for early hotfixes and a maintenance range
+      # for older lines so their patches do not replace the GitHub Latest release.
       - name: Select release branch
         id: branch
         run: node scripts/release-policy.mjs branches "$GITHUB_REF"

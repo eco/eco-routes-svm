@@ -31,6 +31,21 @@ export function verifyRelease(_config, { cwd, branch, lastRelease, nextRelease, 
   }
 }
 
+function releaseBranches(cwd, name) {
+  if (name === 'main') return [name];
+
+  const line = name.match(maintenance)[1];
+  const tags = execFileSync('git', [
+    'tag', '--merged', 'refs/remotes/origin/main', '--sort=-version:refname',
+  ], { cwd, encoding: 'utf8' });
+  const mainLine = tags.split('\n').find((tag) => tag.startsWith('v') && stableVersion.test(tag.slice(1)))
+    ?.slice(1).match(stableVersion)[1];
+
+  // Stock maintenance ranges cannot patch main's current line. Older lines must remain
+  // maintenance branches so the GitHub publisher does not mark their patches as Latest.
+  return line === mainLine ? [name] : ['main', { name, range: `${line}.x`, channel: false }];
+}
+
 function previousLine(cwd, branch, version, baseline) {
   const line = baseline.match(stableVersion)?.[1];
 
@@ -42,20 +57,19 @@ function previousLine(cwd, branch, version, baseline) {
 
   if (remoteRef(cwd, ref)) return;
 
-  const pages = JSON.parse(execFileSync('gh', [
-    'api', '--paginate', '--slurp', `repos/${process.env.GITHUB_REPOSITORY}/releases?per_page=100`,
-  ], { cwd, encoding: 'utf8' }));
+  const tags = execFileSync('gh', [
+    'api', '--paginate', `repos/${process.env.GITHUB_REPOSITORY}/releases?per_page=100`,
+    '--jq', `.[] | select(.draft == false and .prerelease == false) | .tag_name | select(startswith("v${line}."))`,
+  ], { cwd, encoding: 'utf8' });
   let latestPatch = -1n;
 
-  for (const page of pages) {
-    for (const release of page) {
-      const published = release.tag_name.startsWith('v') && release.tag_name.slice(1).match(stableVersion);
+  for (const tag of tags.split('\n')) {
+    const published = tag.startsWith('v') && tag.slice(1).match(stableVersion);
 
-      if (release.draft || release.prerelease || !published || published[1] !== line) continue;
+    if (!published || published[1] !== line) continue;
 
-      const patch = BigInt(published[2]);
-      if (patch > latestPatch) latestPatch = patch;
-    }
+    const patch = BigInt(published[2]);
+    if (patch > latestPatch) latestPatch = patch;
   }
 
   if (latestPatch < 0n) return;
@@ -83,7 +97,7 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
 
   switch (command) {
     case 'branches':
-      writeFileSync(process.env.GITHUB_OUTPUT, `branches=${JSON.stringify([name])}\n`, { flag: 'a' });
+      writeFileSync(process.env.GITHUB_OUTPUT, `branches=${JSON.stringify(releaseBranches(process.cwd(), name))}\n`, { flag: 'a' });
       break;
     case 'verify':
       verifyRelease({}, {
