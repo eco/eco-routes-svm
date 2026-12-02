@@ -84,7 +84,7 @@ Only with publication authorization covering the exact branch and predicted vers
 gh workflow run release.yml --repo eco/eco-routes-svm --ref "$WORKFLOW_REF" -f dry_run=false
 ```
 
-The workflow pushes the deploy tag before semantic-release publishes `v<version>` and assets. After `main` publishes a new line, it creates only the superseded line's branch at the prior published source tag, if absent. Report each applicable outcome separately; workflow success alone is not artifact proof. Do not manually publish beside a running workflow. Do not automatically modify tags, assets, history, or maintenance branches after failure.
+The workflow pushes the deploy tag before semantic-release publishes `v<version>` and assets. After `main` publishes a new line, it freezes only the superseded line, using that line's latest published stable source tag even if it is absent from `main` history. An existing branch or no published stable releases means no branch creation. Report each applicable outcome separately; workflow success alone is not artifact proof. Do not manually publish or cut maintenance branches beside a running Release; the ownership check and a manual cut are not atomic. If publication succeeds but freezing fails, a no-release retry will not repair it. With explicit authorization, verify the latest published stable source tag of the superseded line and create only the missing branch at that tag. Never move an existing branch.
 
 ## 4. Validate published deliverable
 

@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 
-import { previousLine, verifyRelease } from './release-policy.mjs';
+import { verifyRelease } from './release-policy.mjs';
+
+const policy = fileURLToPath(new URL('./release-policy.mjs', import.meta.url));
 
 function fixture(t) {
   const cwd = mkdtempSync(join(tmpdir(), 'release-policy-'));
@@ -24,6 +27,21 @@ function verify(cwd, name, version, baseline = '2.4.7', env = {}) {
   return verifyRelease({}, {
     cwd, branch: { name }, lastRelease: { version: baseline }, nextRelease: { version }, env,
   });
+}
+
+function freeze(cwd, pages, branch = 'main', version = '2.5.0', baseline = '2.4.7') {
+  writeFileSync(join(cwd, 'gh'), `#!/bin/sh
+[ "$*" = "api --paginate --slurp repos/test/repo/releases?per_page=100" ] || exit 64
+[ "$RELEASE_PAGES" != null ] || { echo "API unavailable" >&2; exit 69; }
+printf "%s" "$RELEASE_PAGES"
+`, { mode: 0o755 });
+  const output = execFileSync(process.execPath, [policy, 'previous-line', `refs/heads/${branch}`, version, baseline], {
+    cwd,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, PATH: `${cwd}:${process.env.PATH}`, GITHUB_REPOSITORY: 'test/repo', RELEASE_PAGES: JSON.stringify(pages) },
+  });
+  return output ? JSON.parse(output) : undefined;
 }
 
 test('main can patch until the exact maintenance ref exists, then can only advance lines', (t) => {
@@ -55,17 +73,34 @@ test('global version tags block collisions and real release must match the build
   }), /differs from the build plan/);
 });
 
-test('line promotion freezes only the prior main line and never moves an existing branch', (t) => {
+test('promotion freezes the numerically latest published patch, even off main', (t) => {
   const { cwd, git } = fixture(t);
-  assert.equal(previousLine(cwd, 'main', '2.4.8', '2.4.7'), undefined);
-  assert.equal(previousLine(cwd, 'main', '1.0.0', ''), undefined);
-  assert.equal(previousLine(cwd, 'releases/2.4.x', '2.4.8', '2.4.7'), undefined);
-  const priorHead = git('rev-parse', 'v2.4.7');
-  git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-m', 'feat: promote');
-  assert.deepEqual(previousLine(cwd, 'main', '2.5.0', '2.4.7'), {
-    ref: 'refs/heads/releases/2.4.x', sha: priorHead,
-  });
+  git('switch', '--detach', 'v2.4.7');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-m', 'fix: hotfix');
+  const latestHead = git('rev-parse', 'HEAD');
+  git('push', 'origin', 'HEAD:refs/tags/v2.4.10');
+  git('switch', 'main');
+  const pages = [
+    [{ tag_name: 'v2.4.19', draft: true }, { tag_name: 'v2.40.99' }, { tag_name: 'v2.4.9' }],
+    [{ tag_name: 'v2.4.10' }, { tag_name: 'v2.4.22-rc.1' }, { tag_name: 'v2.4.25', prerelease: true }],
+  ];
+  assert.deepEqual(freeze(cwd, pages), { ref: 'refs/heads/releases/2.4.x', sha: latestHead });
+});
+
+test('promotion skips an unpublished bootstrap line but rejects missing published source tags', (t) => {
+  const { cwd, git } = fixture(t);
+  git('push', 'origin', 'HEAD:refs/tags/v0.1.0');
+  assert.equal(freeze(cwd, [[{ tag_name: 'v0.2.0' }]], 'main', '0.2.0', '0.1.0'), undefined);
+  assert.throws(() => freeze(cwd, [[{ tag_name: 'v2.4.8' }]]), /couldn't find remote ref refs\/tags\/v2\.4\.8/);
+  assert.throws(() => freeze(cwd, null), /API unavailable/);
+});
+
+test('freeze skips non-promotions and preserves an existing maintenance branch', (t) => {
+  const { cwd, git } = fixture(t);
+  assert.equal(freeze(cwd, [], 'main', '2.4.8'), undefined);
+  assert.equal(freeze(cwd, [], 'main', '1.0.0', ''), undefined);
+  assert.equal(freeze(cwd, [], 'releases/2.4.x', '2.4.8'), undefined);
   git('push', 'origin', 'HEAD:refs/heads/releases/2.4.x');
-  assert.equal(previousLine(cwd, 'main', '3.0.0', '2.4.7'), undefined);
+  assert.equal(freeze(cwd, [[{ tag_name: 'v2.4.10' }]]), undefined);
   assert.equal(git('ls-remote', 'origin', 'refs/heads/releases/2.4.x').split('\t')[0], git('rev-parse', 'HEAD'));
 });

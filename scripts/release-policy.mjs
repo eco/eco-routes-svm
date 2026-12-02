@@ -31,16 +31,39 @@ export function verifyRelease(_config, { cwd, branch, lastRelease, nextRelease, 
   }
 }
 
-export function previousLine(cwd, branch, version, baseline) {
-  if (branch !== 'main' || !baseline || version.match(stableVersion)[1] === baseline.match(stableVersion)[1]) {
+function previousLine(cwd, branch, version, baseline) {
+  const line = baseline.match(stableVersion)?.[1];
+
+  if (branch !== 'main' || !line || version.match(stableVersion)[1] === line) {
     return;
   }
 
-  const ref = `refs/heads/releases/${baseline.match(stableVersion)[1]}.x`;
+  const ref = `refs/heads/releases/${line}.x`;
 
   if (remoteRef(cwd, ref)) return;
 
-  const sha = execFileSync('git', ['rev-parse', '--verify', `refs/tags/v${baseline}^{commit}`], { cwd, encoding: 'utf8' }).trim();
+  const pages = JSON.parse(execFileSync('gh', [
+    'api', '--paginate', '--slurp', `repos/${process.env.GITHUB_REPOSITORY}/releases?per_page=100`,
+  ], { cwd, encoding: 'utf8' }));
+  let latestPatch = -1n;
+
+  for (const page of pages) {
+    for (const release of page) {
+      const published = release.tag_name.startsWith('v') && release.tag_name.slice(1).match(stableVersion);
+
+      if (release.draft || release.prerelease || !published || published[1] !== line) continue;
+
+      const patch = BigInt(published[2]);
+      if (patch > latestPatch) latestPatch = patch;
+    }
+  }
+
+  if (latestPatch < 0n) return;
+
+  const tagRef = `refs/tags/v${line}.${latestPatch}`;
+  execFileSync('git', ['fetch', '--quiet', '--no-tags', 'origin', tagRef], { cwd });
+  const sha = execFileSync('git', ['rev-parse', '--verify', 'FETCH_HEAD^{commit}'], { cwd, encoding: 'utf8' }).trim();
+
   return { ref, sha };
 }
 
@@ -69,18 +92,7 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
       break;
     case 'previous-line': {
       const line = previousLine(process.cwd(), name, version, baseline);
-      if (line) {
-        const published = execFileSync('gh', [
-          'release', 'view', `v${baseline}`, '--repo', process.env.GITHUB_REPOSITORY,
-          '--json', 'isDraft,isPrerelease', '--jq', '(.isDraft or .isPrerelease) | not',
-        ], { encoding: 'utf8' }).trim();
-
-        if (published !== 'true') {
-          throw new Error(`Cannot freeze the prior line: v${baseline} is not a published stable release`);
-        }
-
-        console.log(JSON.stringify(line));
-      }
+      if (line) console.log(JSON.stringify(line));
       break;
     }
     default:

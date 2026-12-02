@@ -646,8 +646,10 @@ Releases are published via the manual `Release` GitHub Actions workflow (`.githu
 
 - Dispatch on `main` for the next minor or major. `main` can also patch its last tagged line until the exact `releases/X.Y.x` branch exists.
 - For an early hotfix, create `releases/X.Y.x` at the latest published `vX.Y.Z` source tag, not `deploy/vX.Y.Z`. Merge only fixes through PRs, dispatch on that branch, and forward-port fixes to `main`. The branch must reach a tag on its own line; feature and breaking bumps are refused.
-- After `main` publishes a new line, the workflow creates the prior line's branch at its previous published source tag if absent. It never moves an existing branch. First releases, patches, and maintenance releases create no branch.
+- After `main` publishes a new line, the workflow creates the prior line's branch at its latest published stable source tag, even if that tag is not on `main`. It never moves an existing branch. A line with no published releases (such as a bootstrap-only line) is not frozen.
 - Older branches use their own workflow at dispatch. Before the first hotfix, backport the release workflow, `.releaserc.json`, and `scripts/release-policy.mjs` via a reviewed non-releasing `ci:` commit. If the latest published source tag is missing from the branch's ancestry, merge it through a reviewed PR. Do not reset the branch or move the tag.
+- Do not cut maintenance branches manually while Release is active. The workflow rechecks ownership before publishing, but that check and a manual branch cut are not atomic.
+- If publication succeeds but freezing fails, a no-release retry will not repair it. With explicit authorization, verify the latest published stable source tag of the superseded line, then create only the missing maintenance branch at that tag. Never move an existing branch.
 
 ### What gets published
 
