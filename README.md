@@ -642,6 +642,17 @@ The installer resolves `$ECO_GIT_ROOT/eco-routes-svm`; an existing differently n
 
 Releases are published via the manual `Release` GitHub Actions workflow (`.github/workflows/release.yml`) — there is **no auto-release on push to `main`**. To cut a release, open the Actions tab on GitHub, click **Run workflow** and untick **dry_run**. A dry run (the default) computes the version, derives the program IDs and builds every asset, but publishes nothing: no release, tags or branches. Either way the run summary shows the version and each program's address, and a dry run uploads the would-be assets (`.so` files, IDLs and `program-ids.json`; no script or keypairs) as a workflow artifact. A dry run uses the same secret, so it needs the same `release` environment approval, and its addresses are exactly what a real release from that commit and unchanged secret would publish.
 
+### Release branches
+
+- Dispatch on `main` for the next minor or major. `main` can also patch its last tagged line until the exact `releases/X.Y.x` branch exists.
+- For an early hotfix, create `releases/X.Y.x` at the latest published `vX.Y.Z` source tag, not `deploy/vX.Y.Z`. Merge only fixes through PRs, dispatch on that branch, and forward-port fixes to `main`. The branch must reach a tag on its own line; feature and breaking bumps are refused.
+- Before `main` publishes a new line, the workflow creates the previous line's missing branch at its highest published stable source tag, even if the tag is not on `main`. It never moves an existing branch. A missing stable publication or failed branch creation blocks promotion. A first release has no previous line; the documented `v0.1.0` seed also skips the freeze if no stable release has ever been published.
+- Before dispatching a promotion that needs a new maintenance branch, confirm required CI passed on the exact commit behind that published source tag. The candidate and `deploy/vX.Y.Z` checks do not count. Dry runs do not attempt branch creation.
+- Older branches run their own workflow at dispatch. Before the first hotfix, backport the release workflow policy, `.releaserc.json`, and `scripts/release-policy.mjs` via a reviewed non-releasing `ci:` commit. Preserve the branch's toolchain pins. If the branch lacks the latest published source tag in its ancestry, stop: a squash merge cannot add that ancestry. Maintainers must first arrange a reviewed merge commit under compatible merge rules. Do not reset the branch or move the tag.
+- Do not cut maintenance branches manually while Release is active. The workflow rechecks ownership before publishing, but that check and a manual branch cut are not atomic.
+- Older-line patches leave GitHub Latest unchanged. A hotfix on `main`'s current tagged line can become Latest.
+- If a promotion fails after freezing, leave the branch in place. It owns patches on the previous line. If a run fails after pushing version tags, inspect the tags, release and assets before retrying; a fresh dispatch cannot resume an already-tagged version.
+
 ### What gets published
 
 Each release attaches every production program's bytecode (the verifiable build, from `solana-verify build` in the pinned image) and IDL, built once per cluster, as downloadable assets on the GitHub Release:
@@ -678,9 +689,9 @@ The manual `Reproduce` workflow (`.github/workflows/reproduce.yml`) rebuilds the
 
 The secret is `PROGRAM_KEYPAIR_SECRET` (hex, at least 32 bytes, e.g. `openssl rand -hex 32`), stored in the `release` GitHub environment and the team vault. Anyone holding it can deploy at any release's addresses, and changing it moves every program. Repository settings that protect it:
 
-- the `release` environment allows only `main` (or `releases/**` too, with a ruleset restricting who may create or update those branches), requires reviewers and prevents self-review;
-- CODEOWNERS review is required for `.github/workflows/**`, `scripts/program-keypairs.mjs` and `scripts/program-salts.json`;
-- a tag ruleset forbids updating or deleting `v*` and `deploy/*`.
+- The `release` environment allows `main` and `releases/*`, requires reviewers and prevents self-review. Maintenance branches can also be created manually.
+- The branch ruleset requires reviewed PRs for updates and passing checks on the tagged source commit for branch creation. Review the workflow on the selected release branch before dispatching.
+- Before publication, verify tag-update and tag-deletion protection for `v*` and `deploy/*`.
 
 ### Deploying a release
 
@@ -698,7 +709,7 @@ Runs on one cluster never overlap: a dispatch waits while another run on that cl
 
 - The release exists (`v<version>` and its `deploy/v<version>` tag) and the EVM provers it will trust are deployed, since their addresses are `init` inputs.
 - The workflows build the deployer and run `scripts/deploy-step.sh` from that `deploy/v<version>` tag, not from `main`: a release cut before this pipeline existed cannot use it, and a fix to the pipeline reaches deploys only through a new release.
-- GitHub environment `release` (shared with the release workflow and both clusters): required reviewers, self-review prevented, `main` only. Its approval of the second job, after the plan is visible, is the second pair of eyes on every write.
+- GitHub environment `release` (shared with the release workflow and both clusters) allows `main` and `releases/*`, requires reviewers, and prevents self-review. The second job still needs approval after the plan is visible.
 - The deployer, `Cx92mzUNNr7mazZmuB5uTZtaYPNDFs6RwKVYF2hC7kH3`, holds SOL on the target cluster. A fresh deploy of every program takes about 20 SOL: about 16 SOL of program rent, locked for good once the programs are final, plus the largest buffer (refunded), the reserve top-ups and transaction fees, which grow with `compute_unit_price`. The plan step estimates this from the release and the chain and fails if the balance is short.
 - Environment secrets (approved job only): `PROGRAM_KEYPAIR_SECRET` (the release secret; deploy only) and `DEPLOYER_KEYPAIR` (JSON keypair; pays and is every new program's upgrade authority until it is finalized or closed).
 - Repository secret `ALCHEMY_API_KEY` (an Alchemy app with Solana mainnet and devnet enabled; both jobs use `https://solana-<cluster>.g.alchemy.com/v2/<key>`) and repository variable `DEPLOYER_ADDRESS` (the deployer's public key, which the plan job plans for; the approved job plans for the key it holds, so a mismatch stops it). The RPC URL is redacted from logs and the uploaded artifact.
@@ -848,7 +859,7 @@ Driven by [semantic-release](https://semantic-release.gitbook.io/) reading conve
 | `feat!:` or `BREAKING CHANGE:`     | major |
 | `chore:` / `docs:` / `refactor:` … | none  |
 
-If only `chore:`/`docs:` commits accumulated since the last tag, the workflow exits cleanly and creates no release.
+A dry run reports when no release is due. A real dispatch without a releasable commit fails without publishing anything.
 
 Cargo.toml `version` fields are never bumped; the canonical version is the git tag. The release writes it into each IDL's `metadata.version` after building.
 
@@ -862,12 +873,6 @@ git push origin v0.1.0
 ```
 
 Subsequent releases bump from that tag based on commits.
-
-### Maintenance branches
-
-After every successful release, the workflow automatically pushes a `releases/<major>.<minor>.x` branch (e.g. `releases/1.2.x`) pointing at the new tag. To back-port a patch onto an older minor line, check that branch out, cherry-pick or commit the fix, push, then re-run the Release workflow from the Actions UI with the **Use workflow from** branch selector set to `releases/<major>.<minor>.x`.
-
-semantic-release scopes the version bump to that line (so a `fix:` on `releases/1.2.x` produces `v1.2.1`, never `v1.3.x`).
 
 ## Contributing
 
