@@ -43,7 +43,7 @@ gh release download "v${VERSION}" --repo eco/eco-routes-svm --dir release \
 
 Check selected `.so` filenames, IDL `.address`, manifest address and deploy-tag `declare_id!` agree (`scripts/deploy-step.sh check` performs those checks with `ASSETS`, `CLUSTER`, `PROGRAMS`). Hash the downloaded bytes and retain the release asset inventory. Do not rebuild or substitute local `anchor build` output. Verification must use the release's digest-pinned `VERIFY_IMAGE` and mainnet feature where applicable.
 
-Use comma-separated lib names from the manifest, not hyphenated directory names. Reject unknown, empty, duplicate or policy-forbidden names. Select exactly the authorized set; `all` is supported for ordinary releases but includes the full-manifest buffer-cleanup scope described below, and mixed policy can reject it. Keep the **full** manifest for transitive dependency validation, but derive keys and write only selected programs. Unselected dependencies must already have matching deployed bytecode; they receive no deploy/init/reserve/IDL/verify writes.
+Use comma-separated lib names from the manifest, not hyphenated directory names. Reject unknown, empty, duplicate or policy-forbidden names. Select exactly the authorized set; `all` is supported for ordinary mainnet releases but includes the full-manifest buffer-cleanup scope described below, and mixed policy can reject it. **On devnet `all` always fails** (it includes the provers that need EVM/Tron peers); see [Cluster rules](#cluster-rules-evmtron-peers). Keep the **full** manifest for transitive dependency validation, but derive keys and write only selected programs. Unselected dependencies must already have matching deployed bytecode; they receive no deploy/init/reserve/IDL/verify writes.
 
 ## 2. Review environment and keys without exposing them
 
@@ -96,7 +96,46 @@ Before handoff or temporary-directory cleanup, copy the redacted receipts to the
 )
 ```
 
-Programs without config initialization need no unrelated configuration inputs. For selected programs that require them, supply reviewed inputs through CLI flags or environment: `POLYMER_EMITTERS`, `LAYERZERO_PATHS`, `HYPER_RESERVE_LAMPORTS`, `LAYERZERO_RESERVE_LAMPORTS`, `COMPUTE_UNIT_PRICE`. On mainnet every plan also needs `EVM_VERSION` and `--evm-assets <dir>` holding `release-manifest.json`, `SHA256SUMS` and `svm-program-ids.json` downloaded from that published `eco/eco-routes` release (`gh release download "v$EVM_VERSION" --repo eco/eco-routes`); Hyperlane senders, LayerZero peers and CCTP peers come only from its `svm.readiness` rows, and the plan stops unless the manifest pins this exact SVM version and `program-ids.json`. Devnet refuses `hyper_prover`, `layerzero_prover`, `cctp_prover` and `aggregator_prover`, plus `EVM_VERSION`/`LAYERZERO_PATHS`. Read the tag's README deployment input table and `packages/deployer/src/inputs.rs` for exact JSON; never use example peer/worker addresses as real configuration. Aggregator membership comes from the release, not an operator override.
+Programs without config initialization need no unrelated configuration inputs. For selected programs that require them, supply reviewed inputs through CLI flags or environment: `POLYMER_EMITTERS`, `LAYERZERO_PATHS`, `HYPER_RESERVE_LAMPORTS`, `LAYERZERO_RESERVE_LAMPORTS`, `COMPUTE_UNIT_PRICE`, and on mainnet `EVM_VERSION` plus `--evm-assets "$EVM_DIR"`. Read the tag's README deployment input table and `packages/deployer/src/inputs.rs` for exact JSON; never use example peer/worker addresses as real configuration. Aggregator membership comes from the release, not an operator override.
+
+### Cluster rules: EVM/Tron peers
+
+Hyperlane senders, LayerZero peers and CCTP peers are never operator inputs. They come only from the published `eco/eco-routes` (EVM/Tron) release that pins this SVM release. The four programs that need them are `hyper_prover`, `layerzero_prover`, `cctp_prover` and `aggregator_prover` (the aggregator's members are those provers). The rules below are enforced by both `deploy.yml` and the deployer; follow them, do not work around them.
+
+1. **Devnet: select an explicit peerless list.** Devnet has no EVM release, so any selection containing one of the four programs fails with `DevnetPeers` before the chain is read. `programs=all` always contains them, so on devnet it always fails. Pass the explicit list instead, limited to the authorized set: `portal`, `intent_chainer`, `local_prover`, `flash_fulfiller`, `proof_helper`, `polymer_prover` (e.g. `programs=portal,intent_chainer,local_prover,flash_fulfiller,proof_helper,polymer_prover`). Dependencies you do not select must already be live with matching bytecode; read them from the release with `jq 'map_values(.dependencies)' "$ASSETS/program-ids.json"`. Never switch the cluster, pass a stand-in EVM release, or patch the deployer to get a peered prover onto devnet. If a task requires one there, stop and report it as out of scope.
+2. **Devnet: never set `evm_version`, `--evm-assets` or `layerzero_paths`.** An EVM release pins mainnet SVM program IDs and mainnet EVM/Tron prover addresses, so it has no meaning on devnet. Leave them empty or omitted. `polymer_emitters` is still a devnet input (the EVM testnet `PolymerProver` addresses).
+3. **Mainnet: `evm_version` is required on every plan**, including chainer-only plans. Find the EVM release that pins this SVM version; never guess or pick the latest:
+
+   ```bash
+   # READ: prints the SVM version and program-ids hash an EVM release pins.
+   gh release download "v$EVM_VERSION" --repo eco/eco-routes --pattern release-manifest.json -O - \
+     | jq '{version, svm: .svm.version, programIdsSha256: .svm.programIdsSha256}'
+   sha256sum "$ASSETS/program-ids.json"
+   ```
+
+   `svm` must equal `$VERSION` and `programIdsSha256` must equal the hash of this release's `program-ids.json`. For a local plan, download the three assets into `EVM_DIR` and pass `--evm-assets "$EVM_DIR"`, as the workflow does: `gh release download "v$EVM_VERSION" --repo eco/eco-routes --dir "$EVM_DIR" --pattern release-manifest.json --pattern SHA256SUMS --pattern svm-program-ids.json`. Before the chain is read, the plan checks:
+   - `release-manifest.json` and `svm-program-ids.json` match `SHA256SUMS`, and `svm-program-ids.json` matches the manifest's `assets` hash
+   - `manifest.version` equals `evm_version`
+   - `svm.repository` is `eco/eco-routes-svm`, `svm.version` is `$VERSION`, and `svm.programIdsSha256` matches both `program-ids.json` files
+   - each `svm.readiness` row names its prover's config PDA
+
+   It then decodes the peers from those rows. The plan summary prints `EVM/Tron peers from eco/eco-routes v<evm_version> (release-manifest.json sha256 …)`, and the plan hash covers that version and hash. When selecting `layerzero_prover`, `layerzero_paths` must name exactly the LayerZero EIDs of that release.
+4. **Errors and the correct response.** The deployer prints the message; the variant is in `packages/deployer/src/commands.rs` (`commands::Error`) or `packages/deployer/src/evm_release.rs` (`evm_release::Error`, wrapped as `commands::Error::EvmRelease`). None of these errors is ever fixed by weakening the check.
+
+| Variant | Message starts with | Cause | Response |
+|---|---|---|---|
+| `commands::Error::DevnetPeers { programs }` | `devnet cannot deploy <programs>` | Devnet selection includes a peered prover, e.g. `all` | Re-plan with the explicit peerless list from rule 1, without the named programs |
+| `commands::Error::MainnetOnlyInput { input }` | `<input> is mainnet-only` (workflow: `evm_version and layerzero_paths are mainnet-only`) | `evm_version`, `evm_assets` or `layerzero_paths` set on devnet | Clear that input and re-plan |
+| `commands::Error::MissingEvmRelease` | `a mainnet deploy needs evm_version` (workflow: `mainnet needs evm_version`) | Mainnet plan without `evm_version` or `--evm-assets` | Find the pinning release with rule 3 and re-plan; if none pins `$VERSION`, stop and report |
+| `evm_release::Error::SvmVersion` | `EVM release v<x> pins SVM v<y>, not v<z>` | Pin mismatch: that EVM release belongs to another SVM release | Use the EVM release that pins `$VERSION`. If none exists, stop: the fix is deploying SVM `v<y>` or cutting an EVM release that pins `v<z>`, both human decisions |
+| `evm_release::Error::ProgramIds` | `EVM release v<x> pins program-ids.json sha256 …, but … hashes to …` | This SVM release's program IDs are not the ones the EVM release was built against | Stop and report; do not re-derive IDs or edit `program-ids.json` |
+| `evm_release::Error::NoSvmPin`, `evm_release::Error::Repository` | `EVM release v<x> pins no SVM release`, `… pins SVM peers from …, not eco/eco-routes-svm` | That EVM release does not pin an SVM release of this repository | Choose the EVM release that pins `$VERSION` (rule 3); if none, stop and report |
+| `evm_release::Error::Read`, `evm_release::Error::Json` | `cannot read EVM release file …`, `EVM release file … is not valid` | Assets not downloaded into `EVM_DIR`, wrong directory, or a truncated file | Download the three assets into a fresh `EVM_DIR` (rule 3) and re-plan |
+| `evm_release::Error::Checksum`, `evm_release::Error::Version` | `EVM release file … is missing from SHA256SUMS or does not match it`, `the EVM release manifest is for v…, not v…` | Corrupt, partial or mismatched download | Re-download into a fresh `EVM_DIR` once; if it repeats, stop and report a possibly altered release |
+| `evm_release::Error::ConfigAccount`, `evm_release::Error::Row`, `evm_release::Error::UnknownProgram` | `… lists <prover> peers for account …, not its config …`, `… lists a … peer row … that is not …`, `… lists peers for …, which this SVM release does not have` | The EVM release's readiness rows do not fit this SVM release | Stop and report; the EVM release must be fixed upstream |
+| `evm_release::Error::NoPeers` | `EVM release v<x> lists no peers for <program>` | The selected prover has no peers in that release | Drop it from the selection if authorized; otherwise stop and report |
+| `evm_release::Error::PathEids` | `layerzero_paths must name exactly the EIDs of EVM release v<x>: missing […], unexpected […]` | Paths JSON does not match the release's LayerZero peers | Add a reviewed path for each missing EID, remove each unexpected one, re-plan |
+| `evm_release::Error::InvalidPaths` | `invalid layerzero_paths JSON` | Malformed paths | Fix the JSON shape (`{"<eid>": {send_uln, receive_uln, executor}}`) and re-plan |
 
 Review normalized inputs, selected set, policy, dependency closure, genesis hash, deployer, observed bytecode/authority/configs, actions, funding and `plan_hash`:
 
@@ -128,6 +167,8 @@ Only when dispatch is authorized, use the reviewed allowed `WORKFLOW_REF`, versi
 gh workflow run deploy.yml --repo eco/eco-routes-svm --ref "$WORKFLOW_REF" \
   -f version="$VERSION" -f cluster="$CLUSTER" -f programs="$PROGRAMS" \
   -f compute_unit_price="$COMPUTE_UNIT_PRICE"
+# Mainnet only, always: -f evm_version="$EVM_VERSION" (plus -f layerzero_paths=... when selecting layerzero_prover).
+# Devnet: never pass evm_version or layerzero_paths; PROGRAMS must be an explicit peerless list.
 ```
 
 For other selections include their reviewed workflow inputs. Stop at the environment gate for independent human review. Read the actual plan-job summary, not only the local readiness plan. The approved job re-plans with the secret's public key and requires the same hash; apply rechecks before writes. Changed chain state means a fresh plan/review, never gate bypass.
