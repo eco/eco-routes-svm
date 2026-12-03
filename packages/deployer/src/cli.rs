@@ -67,14 +67,12 @@ pub struct ChainArgs {
 
 #[derive(Debug, Args)]
 pub struct InputArgs {
-    #[arg(long, env = "HYPER_SENDERS", default_value = "")]
-    pub hyper_senders: String,
     #[arg(long, env = "POLYMER_EMITTERS", default_value = "")]
     pub polymer_emitters: String,
-    #[arg(long, env = "LAYERZERO", default_value = "")]
-    pub layerzero: String,
-    #[arg(long, env = "CCTP", default_value = "")]
-    pub cctp: String,
+    /// `{"<eid>": {"send_uln", "receive_uln", "executor"}}`, one path per LayerZero peer of
+    /// the EVM release; mainnet only.
+    #[arg(long, env = "LAYERZERO_PATHS", default_value = "")]
+    pub layerzero_paths: String,
     #[arg(long, env = "HYPER_RESERVE_LAMPORTS", default_value = "")]
     pub hyper_reserve_lamports: String,
     #[arg(long, env = "LAYERZERO_RESERVE_LAMPORTS", default_value = "")]
@@ -82,6 +80,14 @@ pub struct InputArgs {
     /// Micro-lamports per compute unit for the run's deploys and `apply`; part of the plan hash.
     #[arg(long, env = "COMPUTE_UNIT_PRICE", default_value = "0")]
     pub compute_unit_price: String,
+    /// The eco-routes EVM/Tron release that pins this SVM release and supplies its peers;
+    /// required on mainnet, refused on devnet.
+    #[arg(long, env = "EVM_VERSION", default_value = "")]
+    pub evm_version: String,
+    /// Directory holding that release's `release-manifest.json`, `SHA256SUMS` and
+    /// `svm-program-ids.json`; mainnet only.
+    #[arg(long)]
+    pub evm_assets: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -214,13 +220,13 @@ mod tests {
         "11111111111111111111111111111112",
     ];
     const INPUTS: [&str; 12] = [
-        "--hyper-senders",
-        "0xaa",
+        "--evm-version",
+        "1.4.0",
+        "--evm-assets",
+        "evm-release",
         "--polymer-emitters",
         "0xbb",
-        "--layerzero",
-        "{}",
-        "--cctp",
+        "--layerzero-paths",
         "{}",
         "--hyper-reserve-lamports",
         "1",
@@ -285,6 +291,8 @@ mod tests {
             "11111111111111111111111111111112"
         );
         assert_eq!(plan.inputs.layerzero_reserve_lamports, "2");
+        assert_eq!(plan.inputs.evm_version, "1.4.0");
+        assert_eq!(plan.inputs.evm_assets, Some("evm-release".into()));
     }
 
     #[test]
@@ -448,6 +456,14 @@ mod tests {
             with_chain(&["apply", "--plan", "p"]),
             plan("testnet", valid_deployer),
             plan("devnet", "not-an-address"),
+            // The EVM release supplies these now; the deployer no longer takes them.
+            [
+                plan("mainnet", valid_deployer),
+                vec!["--hyper-senders", "0xaa"],
+            ]
+            .concat(),
+            [plan("mainnet", valid_deployer), vec!["--layerzero", "{}"]].concat(),
+            [plan("mainnet", valid_deployer), vec!["--cctp", "{}"]].concat(),
         ];
 
         rejected

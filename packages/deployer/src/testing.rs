@@ -165,6 +165,7 @@ pub fn plan(reserve_lamports: u64) -> Plan {
         hyper_reserve_lamports: reserve_lamports.to_string(),
         layerzero_reserve_lamports: reserve_lamports.to_string(),
         compute_unit_price: "0".into(),
+        evm_release: None,
     })
     .unwrap();
 
@@ -380,6 +381,93 @@ fn serialize(account: &impl AccountSerialize) -> Vec<u8> {
     account.try_serialize(&mut data).unwrap();
 
     data
+}
+
+/// Hex of `value` as the program stores it: one row of a prover's peer list.
+pub fn row(value: &impl AnchorSerialize) -> String {
+    let mut data = Vec::new();
+    value.serialize(&mut data).unwrap();
+
+    hex::encode(data)
+}
+
+/// The peer rows of one EVM/Tron peer `address`, the CCTP one on domain 0, chain 1.
+pub fn peer_rows(address: &str, eid: u32, chain_id: u64) -> [(&'static str, Vec<String>); 3] {
+    let address: eco_svm_std::Bytes32 = (&address.parse::<crate::EvmAddress>().unwrap()).into();
+
+    [
+        (HYPER_PROVER, vec![row(&address)]),
+        (
+            LAYERZERO_PROVER,
+            vec![row(&layerzero_prover::state::Peer {
+                eid,
+                address,
+                chain_id,
+            })],
+        ),
+        (
+            CCTP_PROVER,
+            vec![row(&cctp_prover::state::Peer {
+                domain: 0,
+                chain_id: 1,
+                sender: address,
+            })],
+        ),
+    ]
+}
+
+/// Writes the files of an EVM release `evm_version` into `directory`: it pins `svm_version`
+/// with `program_ids` and lists `readiness` rows per prover, keyed by its config account.
+pub fn write_evm_release(
+    directory: &std::path::Path,
+    evm_version: &str,
+    svm_version: &str,
+    program_ids: &[u8],
+    readiness: &[(&str, Vec<String>)],
+) {
+    let sha256 = |bytes: &[u8]| hex::encode(solana_sha256_hasher::hash(bytes).to_bytes());
+    let ids: serde_json::Value = serde_json::from_slice(program_ids).unwrap();
+    let readiness = readiness
+        .iter()
+        .map(|(name, expected)| {
+            let seed = match *name {
+                LAYERZERO_PROVER => layerzero_prover::state::STORE_SEED,
+                _ => hyper_prover::state::CONFIG_SEED,
+            };
+            let program: Pubkey = ids[*name]["address"].as_str().unwrap().parse().unwrap();
+            serde_json::json!({
+                "name": name,
+                "key": Pubkey::find_program_address(&[seed], &program).0.to_string(),
+                "expected": expected,
+            })
+        })
+        .collect::<Vec<_>>();
+    let manifest = serde_json::json!({
+        "schema": 1,
+        "version": evm_version,
+        "svm": {
+            "repository": "eco/eco-routes-svm",
+            "version": svm_version,
+            "programIdsSha256": sha256(program_ids),
+            "peers": {},
+            "readiness": readiness,
+        },
+        "assets": { "svm-program-ids.json": sha256(program_ids) },
+    })
+    .to_string();
+    let files = [
+        (crate::evm_release::MANIFEST, manifest.as_bytes()),
+        (crate::evm_release::SVM_PROGRAM_IDS, program_ids),
+    ];
+    let checksums = files
+        .iter()
+        .map(|(name, bytes)| format!("{}  {name}\n", sha256(bytes)))
+        .collect::<String>();
+    std::fs::create_dir_all(directory).unwrap();
+    files
+        .iter()
+        .chain([&(crate::evm_release::CHECKSUMS, checksums.as_bytes())])
+        .for_each(|(name, bytes)| std::fs::write(directory.join(name), bytes).unwrap());
 }
 
 #[test]

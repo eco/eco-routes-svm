@@ -20,20 +20,16 @@ on:
         description: "all or comma-separated program lib names; inherited nondeployable programs are refused"
         type: string
         default: "all"
-      hyper_senders:
-        description: "Comma-separated EVM addresses (20-byte hex) allowed to send via hyper_prover"
+      evm_version:
+        description: "Mainnet: the eco-routes EVM/Tron release, without the v, that pins this SVM release and supplies every EVM/Tron peer. Empty on devnet"
         type: string
         default: ""
       polymer_emitters:
         description: "Comma-separated EVM addresses allowed to emit via polymer_prover"
         type: string
         default: ""
-      layerzero:
-        description: 'JSON {"peers":[{"eid","address","chain_id","path":{"send_uln","receive_uln","executor"}}]}'
-        type: string
-        default: ""
-      cctp:
-        description: 'JSON {"peers":[{"domain","chain_id","sender"}]}; sender is the EVM CCTPProver (20- or 32-byte hex)'
+      layerzero_paths:
+        description: 'Mainnet: JSON {"<eid>":{"send_uln","receive_uln","executor"}}, one path per LayerZero peer of the EVM release'
         type: string
         default: ""
       hyper_reserve_lamports:
@@ -74,10 +70,10 @@ env:
   ASSETS: release
   PLAN: out/plan.json
   BUFFER_DIR: target/program-buffers-${{ github.run_id }}-${{ github.run_attempt }}
-  HYPER_SENDERS: ${{ inputs.hyper_senders }}
+  EVM_VERSION: ${{ inputs.evm_version }}
+  EVM_DIR: evm-release
   POLYMER_EMITTERS: ${{ inputs.polymer_emitters }}
-  LAYERZERO: ${{ inputs.layerzero }}
-  CCTP: ${{ inputs.cctp }}
+  LAYERZERO_PATHS: ${{ inputs.layerzero_paths }}
   HYPER_RESERVE_LAMPORTS: ${{ inputs.hyper_reserve_lamports }}
   LAYERZERO_RESERVE_LAMPORTS: ${{ inputs.layerzero_reserve_lamports }}
   COMPUTE_UNIT_PRICE: ${{ inputs.compute_unit_price }}
@@ -100,6 +96,12 @@ jobs:
           [[ "$PROGRAMS" = all || "$PROGRAMS" =~ ^[a-z0-9_]+(,[a-z0-9_]+)*$ ]] \
             && [[ ",$PROGRAMS," != *,all,* || "$PROGRAMS" = all ]] \
             || { echo "programs must be all or comma-separated program lib names" >&2; exit 1; }
+          if [ "$CLUSTER" = mainnet ]; then
+            [[ "$EVM_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+              || { echo "mainnet needs evm_version: the EVM/Tron release, without the v, that pins this SVM release" >&2; exit 1; }
+          else
+            [ -z "$EVM_VERSION$LAYERZERO_PATHS" ] || { echo "evm_version and layerzero_paths are mainnet-only" >&2; exit 1; }
+          fi
 
       - name: Checkout deploy tag
         uses: actions/checkout@v7
@@ -114,15 +116,27 @@ jobs:
           solana-version: ${{ env.SOLANA_VERSION }}
           github-token: ${{ github.token }}
 
+      # Published only: a draft of eco/eco-routes is invisible to this token. The plan checks the
+      # files against the release's checksums and requires its SVM pin to be this release.
+      - name: Download EVM release
+        if: inputs.cluster == 'mainnet'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "v${EVM_VERSION}" --repo eco/eco-routes --dir "$EVM_DIR" \
+            --pattern release-manifest.json --pattern SHA256SUMS --pattern svm-program-ids.json
+
       - name: Plan
         id: plan
         env:
           RPC_URL: https://solana-${{ inputs.cluster }}.g.alchemy.com/v2/${{ secrets.ALCHEMY_API_KEY }}
         run: |
           mkdir -p out
+          evm=()
+          [ "$CLUSTER" = devnet ] || evm=(--evm-assets "$EVM_DIR")
           deployer plan --version "$VERSION" --cluster "$CLUSTER" \
             --program-ids "$ASSETS/program-ids.json" --assets "$ASSETS" --out "$PLAN" --programs "$PROGRAMS" \
-            --summary "$GITHUB_STEP_SUMMARY" 2>&1 \
+            ${evm[@]+"${evm[@]}"} --summary "$GITHUB_STEP_SUMMARY" 2>&1 \
             | scripts/deploy-step.sh redact | tee out/plan.log
           scripts/deploy-step.sh hash out/plan.log
 
@@ -160,6 +174,16 @@ jobs:
       - name: Install solana-verify
         run: cargo install solana-verify --version "$SOLANA_VERIFY_VERSION" --locked --force
 
+      # Downloaded again: the plan hash covers its manifest, so a release edited since the plan
+      # job read it stops the gate.
+      - name: Download EVM release
+        if: inputs.cluster == 'mainnet'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "v${EVM_VERSION}" --repo eco/eco-routes --dir "$EVM_DIR" \
+            --pattern release-manifest.json --pattern SHA256SUMS --pattern svm-program-ids.json
+
       - name: Plan again and require the approved plan
         id: gate
         env:
@@ -167,8 +191,11 @@ jobs:
           PLAN_HASH: ${{ needs.plan.outputs.hash }}
         run: |
           mkdir -p out
+          evm=()
+          [ "$CLUSTER" = devnet ] || evm=(--evm-assets "$EVM_DIR")
           deployer plan --version "$VERSION" --cluster "$CLUSTER" \
-            --program-ids "$ASSETS/program-ids.json" --assets "$ASSETS" --out "$PLAN" --programs "$PROGRAMS" 2>&1 \
+            --program-ids "$ASSETS/program-ids.json" --assets "$ASSETS" --out "$PLAN" --programs "$PROGRAMS" \
+            ${evm[@]+"${evm[@]}"} 2>&1 \
             | scripts/deploy-step.sh redact | tee out/plan.log
           scripts/deploy-step.sh gate out/plan.log
 

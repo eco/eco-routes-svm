@@ -13,7 +13,10 @@ use solana_sdk::signer::Signer;
 use crate::apply::{self, Step};
 use crate::chain::{self, Chain};
 use crate::classify::{self, classify, ProgramState, Status};
-use crate::cli::{ActionsArgs, ApplyArgs, CloseIdlArgs, Command, PlanArgs, SelectionArgs};
+use crate::cli::{
+    ActionsArgs, ApplyArgs, CloseIdlArgs, Command, InputArgs, PlanArgs, SelectionArgs,
+};
+use crate::evm_release::{self, EvmRelease, EVM_PEERED_PROGRAMS};
 use crate::funding::Funding;
 use crate::idl::{self, Outcome};
 use crate::inputs::{self, Inputs, RawInputs};
@@ -51,6 +54,14 @@ pub enum Error {
     Readback(#[from] readback::Error),
     #[error(transparent)]
     Selection(#[from] selection::Error),
+    #[error(transparent)]
+    EvmRelease(#[from] evm_release::Error),
+    #[error("a mainnet deploy needs evm_version and its release assets: the EVM/Tron release that pins this SVM release supplies every peer")]
+    MissingEvmRelease,
+    #[error("{input} is mainnet-only: devnet has no EVM release to take peers from")]
+    MainnetOnlyInput { input: &'static str },
+    #[error("devnet cannot deploy {programs}: they need EVM/Tron peers, which only a mainnet EVM release supplies")]
+    DevnetPeers { programs: String },
     #[error("plan {expected} no longer matches the chain (now {actual}); plan again and review the new hash")]
     PlanChanged {
         expected: PlanHash,
@@ -207,14 +218,17 @@ pub fn plan(
         &args.programs.parse()?,
         false,
     )?;
+    let (evm_release, (hyper_senders, layerzero, cctp)) =
+        evm_peers(*cluster, version, &selected, program_ids, inputs)?;
     let raw = RawInputs {
-        hyper_senders: inputs.hyper_senders.clone(),
+        hyper_senders,
         polymer_emitters: inputs.polymer_emitters.clone(),
-        layerzero: inputs.layerzero.clone(),
-        cctp: inputs.cctp.clone(),
+        layerzero,
+        cctp,
         hyper_reserve_lamports: inputs.hyper_reserve_lamports.clone(),
         layerzero_reserve_lamports: inputs.layerzero_reserve_lamports.clone(),
         compute_unit_price: inputs.compute_unit_price.clone(),
+        evm_release,
     };
     let document = PlanDocument {
         release,
@@ -232,6 +246,51 @@ pub fn plan(
     print_hash(out, &plan.hash())?;
 
     Ok(funding.require()?)
+}
+
+/// Mainnet takes every EVM/Tron peer from the EVM release, which must pin this SVM release.
+/// Devnet has no such release, so it refuses the programs that need peers; nothing has been
+/// read from the chain yet.
+fn evm_peers(
+    cluster: Cluster,
+    version: &str,
+    selected: &BTreeSet<String>,
+    program_ids: &Path,
+    inputs: &InputArgs,
+) -> Result<(Option<EvmRelease>, evm_release::RawPeers), Error> {
+    match cluster {
+        Cluster::Devnet => {
+            let mainnet_only = [
+                ("evm_version", inputs.evm_version.is_empty()),
+                ("evm_assets", inputs.evm_assets.is_none()),
+                ("layerzero_paths", inputs.layerzero_paths.is_empty()),
+            ];
+            if let Some((input, _)) = mainnet_only.into_iter().find(|(_, absent)| !absent) {
+                return Err(Error::MainnetOnlyInput { input });
+            }
+            let peered = EVM_PEERED_PROGRAMS
+                .into_iter()
+                .filter(|program| selected.contains(*program))
+                .collect::<Vec<_>>();
+            match peered.is_empty() {
+                true => Ok((None, Default::default())),
+                false => Err(Error::DevnetPeers {
+                    programs: peered.join(", "),
+                }),
+            }
+        }
+        Cluster::Mainnet => {
+            let assets = match (inputs.evm_version.is_empty(), &inputs.evm_assets) {
+                (false, Some(assets)) => assets,
+                _ => return Err(Error::MissingEvmRelease),
+            };
+            let (release, peers) =
+                evm_release::load(assets, &inputs.evm_version, version, &read(program_ids)?)?;
+            let raw = peers.raw(&release.version, &inputs.layerzero_paths, selected)?;
+
+            Ok((Some(release), raw))
+        }
+    }
 }
 
 /// Rebuilds the plan from the chain as it is now and refuses unless it hashes to the one in
@@ -958,26 +1017,42 @@ mod tests {
             fs::write(directory.path().join("ids.json"), format!("{{{ids}}}")).unwrap();
             PROGRAMS.iter().for_each(|name| {
                 fs::write(
-                    directory.path().join(format!("{name}.devnet.so")),
+                    directory.path().join(format!("{name}.mainnet.so")),
                     binary(name),
                 )
                 .unwrap();
                 fs::write(
-                    directory.path().join(format!("{name}.devnet.json")),
+                    directory.path().join(format!("{name}.mainnet.json")),
                     release_idl(name),
                 )
                 .unwrap();
             });
-
-            Self {
+            let env = Self {
                 directory,
                 deployer: Keypair::new(),
-            }
+            };
+            env.write_evm_release();
+
+            env
+        }
+
+        /// The EVM release that pins `ids.json` and lists `SENDER` as every prover's peer.
+        fn write_evm_release(&self) {
+            testing::write_evm_release(
+                &self.path("evm"),
+                "1.4.0",
+                "0.0.1",
+                &fs::read(self.path("ids.json")).unwrap(),
+                &testing::peer_rows(SENDER, 1, 1),
+            );
         }
 
         /// A chain holding the deployer's balance and the fixture's LayerZero worker accounts.
         fn chain(&self) -> RecordingChain {
-            let mut chain = RecordingChain::default();
+            let mut chain = RecordingChain {
+                genesis_hash: Cluster::Mainnet.genesis_hash(),
+                ..RecordingChain::default()
+            };
             chain.accounts.insert(
                 self.deployer.pubkey(),
                 Account {
@@ -1001,24 +1076,22 @@ mod tests {
             PlanArgs {
                 programs: "all".into(),
                 version: "0.0.1".into(),
-                cluster: Cluster::Devnet,
+                cluster: Cluster::Mainnet,
                 program_ids: self.path("ids.json"),
                 assets: self.directory.path().into(),
                 out: self.path("plan.json"),
                 summary: Some(self.path("summary.md")),
                 chain: self.read_args(),
                 inputs: InputArgs {
-                    hyper_senders: SENDER.into(),
                     polymer_emitters: SENDER.into(),
-                    layerzero: format!(
-                        r#"{{"peers":[{{"eid":1,"address":"{SENDER}","chain_id":1,"path":{{"send_uln":{uln},"receive_uln":{uln},"executor":{{"max_message_size":10000,"executor":"{EXECUTOR}"}}}}}}]}}"#
-                    ),
-                    cctp: format!(
-                        r#"{{"peers":[{{"domain":0,"chain_id":1,"sender":"{SENDER}"}}]}}"#
+                    layerzero_paths: format!(
+                        r#"{{"1":{{"send_uln":{uln},"receive_uln":{uln},"executor":{{"max_message_size":10000,"executor":"{EXECUTOR}"}}}}}}"#
                     ),
                     hyper_reserve_lamports: "1000000".into(),
                     layerzero_reserve_lamports: "100000000".into(),
                     compute_unit_price: "0".into(),
+                    evm_version: "1.4.0".into(),
+                    evm_assets: Some(self.path("evm")),
                 },
             }
         }
@@ -1032,7 +1105,7 @@ mod tests {
         ) -> Result<PlanHash, Error> {
             let args = SelectionArgs {
                 version: "0.0.1".into(),
-                cluster: Cluster::Devnet,
+                cluster: Cluster::Mainnet,
                 program_ids: self.path("ids.json"),
                 assets: self.directory.path().into(),
                 out: self.path("plan.json"),
@@ -1050,6 +1123,7 @@ mod tests {
         /// its IDL uploaded, and verified unless named in `unverified`.
         fn tested_chain(&self, unverified: &[&str]) -> RecordingChain {
             let mut chain = full_setup(&testing::plan(5_000_000)).chain;
+            chain.genesis_hash = Cluster::Mainnet.genesis_hash();
             chain.accounts.insert(
                 self.deployer.pubkey(),
                 Account {
@@ -1266,28 +1340,27 @@ mod tests {
             "address": chainer.to_string(), "dependencies": ["portal"]
         });
         write_json(&env.path("ids.json"), &ids).unwrap();
+        env.write_evm_release();
         ["portal", "intent_chainer"].into_iter().for_each(|name| {
-            fs::write(env.path(&format!("{name}.devnet.so")), binary(name)).unwrap();
+            fs::write(env.path(&format!("{name}.mainnet.so")), binary(name)).unwrap();
             write_json(
-                &env.path(&format!("{name}.devnet.json")),
+                &env.path(&format!("{name}.mainnet.json")),
                 &serde_json::json!({"address": ids[name]["address"], "metadata": {"name": name}}),
             )
             .unwrap();
         });
         PROGRAMS.iter().for_each(|name| {
-            fs::remove_file(env.path(&format!("{name}.devnet.so"))).unwrap();
-            fs::remove_file(env.path(&format!("{name}.devnet.json"))).unwrap();
+            fs::remove_file(env.path(&format!("{name}.mainnet.so"))).unwrap();
+            fs::remove_file(env.path(&format!("{name}.mainnet.json"))).unwrap();
         });
         PlanArgs {
             programs: "intent_chainer".into(),
             inputs: InputArgs {
-                hyper_senders: "not required".into(),
                 polymer_emitters: String::new(),
-                layerzero: "not JSON".into(),
-                cctp: String::new(),
+                layerzero_paths: "not JSON".into(),
                 hyper_reserve_lamports: "not a number".into(),
                 layerzero_reserve_lamports: String::new(),
-                compute_unit_price: "0".into(),
+                ..env.plan_args().inputs
             },
             ..env.plan_args()
         }
@@ -1396,7 +1469,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(chain.accounts, inherited);
-        let metadata = read(&env.path("intent_chainer.devnet.json")).unwrap();
+        let metadata = read(&env.path("intent_chainer.mainnet.json")).unwrap();
         chain.accounts.insert(
             idl::canonical_address(&chainer),
             idl::uploaded_account(&chainer, &metadata),
@@ -1654,7 +1727,7 @@ mod tests {
                 ..Account::default()
             },
         );
-        let metadata = read(&env.path("intent_chainer.devnet.json")).unwrap();
+        let metadata = read(&env.path("intent_chainer.mainnet.json")).unwrap();
         chain.accounts.insert(
             idl::canonical_address(&chainer),
             idl::uploaded_account(&chainer, &metadata),
@@ -1748,7 +1821,10 @@ mod tests {
         let mut out = Vec::new();
 
         let error = plan(
-            &RecordingChain::default(),
+            &RecordingChain {
+                genesis_hash: Cluster::Mainnet.genesis_hash(),
+                ..RecordingChain::default()
+            },
             &env.plan_args(),
             &env.deployer.pubkey(),
             &mut out,
@@ -1792,7 +1868,7 @@ mod tests {
     fn plan_fails_on_an_rpc_of_another_cluster() {
         let env = Env::new();
         let chain = RecordingChain {
-            genesis_hash: Cluster::Mainnet.genesis_hash(),
+            genesis_hash: Cluster::Devnet.genesis_hash(),
             ..env.chain()
         };
 
@@ -1809,6 +1885,198 @@ mod tests {
             "{error:?}"
         );
         assert!(!env.path("plan.json").exists());
+    }
+
+    /// `plan_args` on devnet: no EVM release, and the release assets copied to devnet names.
+    fn devnet_args(env: &Env, programs: &str) -> PlanArgs {
+        PROGRAMS.iter().for_each(|name| {
+            ["so", "json"].iter().for_each(|extension| {
+                fs::copy(
+                    env.path(&format!("{name}.mainnet.{extension}")),
+                    env.path(&format!("{name}.devnet.{extension}")),
+                )
+                .unwrap();
+            })
+        });
+
+        PlanArgs {
+            programs: programs.into(),
+            cluster: Cluster::Devnet,
+            inputs: InputArgs {
+                layerzero_paths: String::new(),
+                evm_version: String::new(),
+                evm_assets: None,
+                ..env.plan_args().inputs
+            },
+            ..env.plan_args()
+        }
+    }
+
+    #[test]
+    fn devnet_refuses_programs_that_need_evm_peers_before_reading_the_chain() {
+        let env = Env::new();
+        // A mainnet ledger: a plan that read it would fail on the cluster instead.
+        let chain = env.chain();
+
+        [
+            (
+                "all",
+                "hyper_prover, layerzero_prover, cctp_prover, aggregator_prover",
+            ),
+            ("aggregator_prover", "aggregator_prover"),
+            ("cctp_prover,local_prover", "cctp_prover"),
+        ]
+        .into_iter()
+        .for_each(|(programs, refused)| {
+            let error = plan(
+                &chain,
+                &devnet_args(&env, programs),
+                &env.deployer.pubkey(),
+                &mut Vec::new(),
+            )
+            .unwrap_err();
+
+            assert!(
+                matches!(&error, Error::DevnetPeers { programs } if programs == refused),
+                "{error:?}"
+            );
+        });
+        assert!(!env.path("plan.json").exists());
+
+        let devnet = RecordingChain {
+            genesis_hash: Cluster::Devnet.genesis_hash(),
+            ..env.chain()
+        };
+        let mut out = Vec::new();
+        plan(
+            &devnet,
+            &devnet_args(&env, "local_prover,polymer_prover"),
+            &env.deployer.pubkey(),
+            &mut out,
+        )
+        .unwrap();
+        let file: PlanFile = read_json(&env.path("plan.json")).unwrap();
+        assert_eq!(file.document.inputs.evm_release, None);
+        assert_eq!(file.hash, hash_line(&out).to_string());
+    }
+
+    #[test]
+    fn devnet_refuses_the_mainnet_only_inputs() {
+        let env = Env::new();
+        let refused = |inputs: InputArgs| {
+            let args = PlanArgs {
+                inputs,
+                ..devnet_args(&env, "local_prover")
+            };
+
+            plan(&env.chain(), &args, &env.deployer.pubkey(), &mut Vec::new()).unwrap_err()
+        };
+        let base = || devnet_args(&env, "local_prover").inputs;
+
+        assert!(matches!(
+            refused(InputArgs {
+                evm_version: "1.4.0".into(),
+                ..base()
+            }),
+            Error::MainnetOnlyInput {
+                input: "evm_version"
+            }
+        ));
+        assert!(matches!(
+            refused(InputArgs {
+                layerzero_paths: "{}".into(),
+                ..base()
+            }),
+            Error::MainnetOnlyInput {
+                input: "layerzero_paths"
+            }
+        ));
+    }
+
+    #[test]
+    fn mainnet_needs_the_evm_release_that_pins_this_svm_release() {
+        let env = Env::new();
+        let error = |inputs: InputArgs| {
+            let args = PlanArgs {
+                inputs,
+                ..env.plan_args()
+            };
+
+            plan(&env.chain(), &args, &env.deployer.pubkey(), &mut Vec::new()).unwrap_err()
+        };
+
+        assert!(matches!(
+            error(InputArgs {
+                evm_version: String::new(),
+                ..env.plan_args().inputs
+            }),
+            Error::MissingEvmRelease
+        ));
+        assert!(matches!(
+            error(InputArgs {
+                evm_assets: Some(env.path("not-downloaded")),
+                ..env.plan_args().inputs
+            }),
+            Error::EvmRelease(evm_release::Error::Read { .. })
+        ));
+        testing::write_evm_release(
+            &env.path("evm"),
+            "1.4.0",
+            "0.0.2",
+            &fs::read(env.path("ids.json")).unwrap(),
+            &testing::peer_rows(SENDER, 1, 1),
+        );
+        let pinned_elsewhere = error(env.plan_args().inputs);
+        assert!(
+            matches!(
+                &pinned_elsewhere,
+                Error::EvmRelease(evm_release::Error::SvmVersion { pinned, deploying, .. })
+                    if pinned == "0.0.2" && deploying == "0.0.1"
+            ),
+            "{pinned_elsewhere:?}"
+        );
+        assert!(!env.path("plan.json").exists());
+    }
+
+    #[test]
+    fn the_plan_hash_binds_the_evm_release_its_peers_came_from() {
+        let env = Env::new();
+        let hash = env.plan(&env.chain());
+        let file: PlanFile = read_json(&env.path("plan.json")).unwrap();
+        let summary = fs::read_to_string(env.path("summary.md")).unwrap();
+        let manifest = fs::read(env.path("evm").join(evm_release::MANIFEST)).unwrap();
+
+        let recorded = file.document.inputs.evm_release.unwrap();
+        assert_eq!(recorded.version, "1.4.0");
+        assert_eq!(recorded.manifest_sha256, hex::encode(sha256(&manifest)));
+        assert!(
+            summary.contains("EVM/Tron peers from eco/eco-routes v1.4.0"),
+            "{summary}"
+        );
+        assert!(summary.contains(&format!(
+            "{HYPER_PROVER} senders: 0x{}",
+            SENDER[2..].to_lowercase()
+        )));
+
+        // The same peers from another EVM release are another plan to approve.
+        testing::write_evm_release(
+            &env.path("other-evm"),
+            "1.4.1",
+            "0.0.1",
+            &fs::read(env.path("ids.json")).unwrap(),
+            &testing::peer_rows(SENDER, 1, 1),
+        );
+        let args = PlanArgs {
+            inputs: InputArgs {
+                evm_version: "1.4.1".into(),
+                evm_assets: Some(env.path("other-evm")),
+                ..env.plan_args().inputs
+            },
+            ..env.plan_args()
+        };
+        let mut out = Vec::new();
+        plan(&env.chain(), &args, &env.deployer.pubkey(), &mut out).unwrap();
+        assert_ne!(hash_line(&out), hash);
     }
 
     #[test]
@@ -1842,7 +2110,7 @@ mod tests {
     #[test]
     fn plan_fails_on_a_missing_binary() {
         let env = Env::new();
-        fs::remove_file(env.path("hyper_prover.devnet.so")).unwrap();
+        fs::remove_file(env.path("hyper_prover.mainnet.so")).unwrap();
 
         let error = plan(
             &env.chain(),
@@ -1862,7 +2130,7 @@ mod tests {
         fs::remove_file(env.path("ids.json")).unwrap();
         PROGRAMS
             .iter()
-            .for_each(|name| fs::remove_file(env.path(&format!("{name}.devnet.so"))).unwrap());
+            .for_each(|name| fs::remove_file(env.path(&format!("{name}.mainnet.so"))).unwrap());
 
         let members_then_aggregator = [
             CCTP_PROVER,
@@ -2005,7 +2273,7 @@ mod tests {
         let env = Env::new();
         let mut chain = env.chain();
         env.plan(&chain);
-        fs::write(env.path("hyper_prover.devnet.so"), b"another build").unwrap();
+        fs::write(env.path("hyper_prover.mainnet.so"), b"another build").unwrap();
 
         let error = env.apply(&mut chain);
 
@@ -2145,7 +2413,7 @@ mod tests {
         let foreign = env.idl(&mut chain).unwrap_err();
         env.deploy(&mut chain, HYPER_PROVER);
         fs::write(
-            env.path("hyper_prover.devnet.json"),
+            env.path("hyper_prover.mainnet.json"),
             release_idl(LOCAL_PROVER),
         )
         .unwrap();
