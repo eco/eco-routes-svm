@@ -81,17 +81,22 @@ Before handoff or temporary-directory cleanup, copy the redacted receipts to the
 
 ```bash
 # In the reviewed deploy-tag checkout. Set RPC_URL privately; never enable shell tracing.
-# DEPLOYER is the reviewed public key; PROGRAMS is the exact selection.
+# DEPLOYER is the reviewed public key; PROGRAMS is the exact selection; CLUSTER is devnet or mainnet.
+# Mainnet: export EVM_VERSION (the deployer reads it) and download that release into EVM_DIR first
+# (rule 3 below); export LAYERZERO_PATHS only when PROGRAMS includes layerzero_prover.
+# Devnet: leave EVM_VERSION and LAYERZERO_PATHS unset; PROGRAMS is an explicit peerless list.
 (
   set -euo pipefail
   set +x
   export ASSETS=release
+  evm=()
+  [ "$CLUSTER" = devnet ] || evm=(--evm-assets "$EVM_DIR")
   receipt_dir=$(mktemp -d "${TMPDIR:-/tmp}/routes-svm-plan.XXXXXXXX")
   printf 'Plan receipt directory: %s\n' "$receipt_dir"
   deployer plan --version "$VERSION" --cluster "$CLUSTER" \
     --program-ids "$ASSETS/program-ids.json" --assets "$ASSETS" \
     --out "$receipt_dir/plan.json" --summary "$receipt_dir/summary.md" \
-    --programs "$PROGRAMS" --deployer "$DEPLOYER" \
+    --programs "$PROGRAMS" --deployer "$DEPLOYER" ${evm[@]+"${evm[@]}"} \
     2>&1 | scripts/deploy-step.sh redact | tee "$receipt_dir/plan.log"
 )
 ```
@@ -138,7 +143,8 @@ Hyperlane senders, LayerZero peers and CCTP peers are never operator inputs. The
 | `evm_release::Error::NoPeers` | `EVM release v<x> lists no peers for <program>` | The selected prover has no peers in that release | Drop it from the selection if authorized; otherwise stop and report |
 | `evm_release::Error::PathEids` | `layerzero_paths must name exactly the EIDs of EVM release v<x>: missing […], unexpected […]` | Paths JSON does not match the release's LayerZero peers | Add a reviewed path for each missing EID, remove each unexpected one, re-plan |
 | `evm_release::Error::DuplicateReadiness`, `evm_release::Error::DuplicateEid` | `EVM release v<x> lists the readiness of … more than once`, `… lists LayerZero EID … more than once` | Malformed manifest; the EVM release producer cannot emit this | Stop and report; the EVM release must be fixed upstream |
-| `evm_release::Error::InvalidPaths` | `invalid layerzero_paths JSON` | Malformed paths | Fix the JSON shape (`{"<eid>": {send_uln, receive_uln, executor}}`) and re-plan |
+| `evm_release::Error::InvalidPaths` | `invalid layerzero_paths JSON` | `layerzero_paths` is not a JSON object keyed by EID | Fix the JSON shape (`{"<eid>": {send_uln, receive_uln, executor}}`) and re-plan |
+| `inputs::Error::InvalidLayerZeroJson` | `invalid layerzero JSON: …` | The shape and EIDs are right, but a path's contents are not (unknown or missing field, bad DVN or executor address, wrong number type) | Fix that path's `send_uln` / `receive_uln` / `executor` fields as the message names, and re-plan |
 | `evm_release::Error::UnselectedPaths` | `layerzero_paths is set but layerzero_prover is not selected` | Paths given for a plan that writes no LayerZero config | Clear `layerzero_paths` and re-plan; never add `layerzero_prover` just to consume them |
 
 Review normalized inputs, selected set, policy, dependency closure, genesis hash, deployer, observed bytecode/authority/configs, actions, funding and `plan_hash`:
@@ -164,15 +170,26 @@ Use the current plan estimate, not historical SOL spent. It includes program ren
 Read current `deploy.yml` and the release-tag script before dispatch. The dispatch ref and the deploy tag are different identities. `deploy.yml` (its input validation, including the devnet refusal) runs from the ref you dispatch. The deployer and `deploy-step.sh` come from `deploy/v${VERSION}`, which the workflow checks out. **Dispatch from `main`.** The `release` environment also allows `releases/*`, but a maintenance branch can carry an older `deploy.yml`. Never dispatch from a feature branch, a PR head or a tag. Deploy tags cut before the EVM-release deployer (`v3.4.0` and earlier) cannot plan mainnet: their deployer rejects `--evm-assets`. That needs a newer SVM release, not a workaround. Confirm no same-cluster lifecycle run overlaps. One concurrency group covers Deploy/Finalize/Close; newer waiting runs can cancel older waiting runs.
 A dispatch used only to inspect the plan must be rejected/cancelled at its pending environment gate by an authorized operator. Leaving it waiting retains the shared cluster concurrency slot and can block other lifecycle runs. Prefer local read-only planning when no execution is authorized.
 
-Only when dispatch is authorized, use the reviewed allowed `WORKFLOW_REF`, version, cluster and exact `PROGRAMS` selection. Add any required program-specific workflow inputs from the reviewed configuration; do not dispatch with missing setup inputs. The common dispatch arguments are:
+Only when dispatch is authorized, dispatch Deploy with `--ref main` and the reviewed version, cluster and exact `PROGRAMS` selection. Add any required program-specific workflow inputs from the reviewed configuration (`polymer_emitters`, reserves); do not dispatch with missing setup inputs. Use the block for the cluster:
 
 ```bash
 # WRITE: creates a deployment workflow run; requires explicit scope authorization.
-gh workflow run deploy.yml --repo eco/eco-routes-svm --ref "$WORKFLOW_REF" \
-  -f version="$VERSION" -f cluster="$CLUSTER" -f programs="$PROGRAMS" \
+# Devnet: PROGRAMS is an explicit peerless list; never pass evm_version or layerzero_paths.
+gh workflow run deploy.yml --repo eco/eco-routes-svm --ref main \
+  -f version="$VERSION" -f cluster=devnet -f programs="$PROGRAMS" \
   -f compute_unit_price="$COMPUTE_UNIT_PRICE"
-# Mainnet only, always: -f evm_version="$EVM_VERSION" (plus -f layerzero_paths=... when selecting layerzero_prover).
-# Devnet: never pass evm_version or layerzero_paths; PROGRAMS must be an explicit peerless list.
+```
+
+```bash
+# WRITE: creates a deployment workflow run; requires explicit scope authorization.
+# Mainnet: evm_version always; layerzero_paths only when PROGRAMS includes layerzero_prover
+# (leave LAYERZERO_PATHS unset or empty otherwise).
+lz=()
+[ -z "${LAYERZERO_PATHS:-}" ] || lz=(-f "layerzero_paths=$LAYERZERO_PATHS")
+gh workflow run deploy.yml --repo eco/eco-routes-svm --ref main \
+  -f version="$VERSION" -f cluster=mainnet -f programs="$PROGRAMS" \
+  -f compute_unit_price="$COMPUTE_UNIT_PRICE" -f evm_version="$EVM_VERSION" \
+  ${lz[@]+"${lz[@]}"}
 ```
 
 For other selections include their reviewed workflow inputs. Stop at the environment gate for independent human review. Read the actual plan-job summary, not only the local readiness plan. The approved job re-plans with the secret's public key and requires the same hash; apply rechecks before writes. Changed chain state means a fresh plan/review, never gate bypass.
