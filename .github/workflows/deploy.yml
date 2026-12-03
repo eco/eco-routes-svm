@@ -96,12 +96,24 @@ jobs:
           [[ "$PROGRAMS" = all || "$PROGRAMS" =~ ^[a-z0-9_]+(,[a-z0-9_]+)*$ ]] \
             && [[ ",$PROGRAMS," != *,all,* || "$PROGRAMS" = all ]] \
             || { echo "programs must be all or comma-separated program lib names" >&2; exit 1; }
-          if [ "$CLUSTER" = mainnet ]; then
-            [[ "$EVM_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
-              || { echo "mainnet needs evm_version: the EVM/Tron release, without the v, that pins this SVM release" >&2; exit 1; }
-          else
-            [ -z "$EVM_VERSION$LAYERZERO_PATHS" ] || { echo "evm_version and layerzero_paths are mainnet-only" >&2; exit 1; }
-          fi
+          # Also checked here, not only by the deployer: the binary comes from deploy/v<version>,
+          # and a tag cut before the EVM-release deployer would plan the peered provers on devnet.
+          case "$CLUSTER" in
+            mainnet)
+              [[ "$EVM_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+                || { echo "mainnet needs evm_version: the EVM/Tron release, without the v, that pins this SVM release" >&2; exit 1; }
+              ;;
+            devnet)
+              [ -z "$EVM_VERSION$LAYERZERO_PATHS" ] || { echo "evm_version and layerzero_paths are mainnet-only" >&2; exit 1; }
+              [ "$PROGRAMS" != all ] \
+                || { echo "devnet cannot deploy all: select the peerless programs explicitly, e.g. portal,intent_chainer,local_prover,flash_fulfiller,proof_helper,polymer_prover" >&2; exit 1; }
+              for program in hyper_prover layerzero_prover cctp_prover aggregator_prover; do
+                [[ ",$PROGRAMS," != *",$program,"* ]] \
+                  || { echo "devnet cannot deploy $program: it needs EVM/Tron peers, which only a mainnet EVM release supplies" >&2; exit 1; }
+              done
+              ;;
+            *) echo "cluster must be devnet or mainnet" >&2; exit 1 ;;
+          esac
 
       - name: Checkout deploy tag
         uses: actions/checkout@v7

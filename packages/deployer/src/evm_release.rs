@@ -36,7 +36,7 @@ pub enum Error {
         path: PathBuf,
         source: serde_json::Error,
     },
-    #[error("EVM release file {file} is missing from {CHECKSUMS} or does not match it")]
+    #[error("EVM release file {file} is missing from {CHECKSUMS}, listed more than once, or does not match it")]
     Checksum { file: &'static str },
     #[error("the EVM release manifest is for v{actual}, not v{expected}")]
     Version { expected: String, actual: String },
@@ -79,8 +79,14 @@ pub enum Error {
     },
     #[error("EVM release v{evm} lists no peers for {program}")]
     NoPeers { evm: String, program: &'static str },
+    #[error("EVM release v{evm} lists the readiness of {name} more than once")]
+    DuplicateReadiness { evm: String, name: String },
+    #[error("EVM release v{evm} lists LayerZero EID {eid} more than once")]
+    DuplicateEid { evm: String, eid: u32 },
     #[error("invalid layerzero_paths JSON: {reason}")]
     InvalidPaths { reason: String },
+    #[error("layerzero_paths is set but layerzero_prover is not selected; leave it empty")]
+    UnselectedPaths,
     #[error("layerzero_paths must name exactly the EIDs of EVM release v{evm}: missing [{missing}], unexpected [{unexpected}]")]
     PathEids {
         evm: String,
@@ -169,12 +175,14 @@ pub fn load(
     let checksums = String::from_utf8_lossy(&read(CHECKSUMS)?).into_owned();
     let listed = |file: &'static str, bytes: &[u8]| {
         let hash = sha256_hex(bytes);
-        match checksums
+        let entries = checksums
             .lines()
-            .any(|line| line.split_once("  ") == Some((hash.as_str(), file)))
-        {
-            true => Ok(()),
-            false => Err(Error::Checksum { file }),
+            .filter_map(|line| line.split_once("  "))
+            .filter(|(_, name)| *name == file)
+            .collect::<Vec<_>>();
+        match entries.as_slice() {
+            [(listed, _)] if *listed == hash => Ok(()),
+            _ => Err(Error::Checksum { file }),
         }
     };
     listed(MANIFEST, &manifest_bytes)?;
@@ -248,12 +256,19 @@ fn peers(
     programs: &BTreeMap<String, ProgramId>,
 ) -> Result<Peers, Error> {
     let mut peers = Peers::default();
+    let mut names = BTreeSet::new();
     for ReadinessCheck {
         name,
         key,
         expected,
     } in readiness
     {
+        if !names.insert(name.clone()) {
+            return Err(Error::DuplicateReadiness {
+                evm: evm.into(),
+                name,
+            });
+        }
         let (program, seed, width): (&'static str, &[u8], usize) = match name.as_str() {
             HYPER_PROVER => (HYPER_PROVER, hyper_prover::state::CONFIG_SEED, 32),
             LAYERZERO_PROVER => (LAYERZERO_PROVER, layerzero_prover::state::STORE_SEED, 44),
@@ -304,11 +319,20 @@ fn peers(
             };
             match program {
                 HYPER_PROVER => peers.hyper_senders.push(address(0)?),
-                LAYERZERO_PROVER => peers.layerzero.push(LayerZeroRow {
-                    eid: u32_at(0),
-                    address: address(4)?,
-                    chain_id: u64_at(36),
-                }),
+                LAYERZERO_PROVER => {
+                    let eid = u32_at(0);
+                    if peers.layerzero.iter().any(|peer| peer.eid == eid) {
+                        return Err(Error::DuplicateEid {
+                            evm: evm.into(),
+                            eid,
+                        });
+                    }
+                    peers.layerzero.push(LayerZeroRow {
+                        eid,
+                        address: address(4)?,
+                        chain_id: u64_at(36),
+                    })
+                }
                 _ => peers.cctp.push(CctpRow {
                     domain: u32_at(0),
                     chain_id: u64_at(4),
@@ -328,7 +352,8 @@ impl Peers {
     /// The peers as the plan's raw `hyper_senders`, `layerzero` and `cctp` inputs, so the plan
     /// file and `apply` keep their format. `layerzero_paths` maps each EID to its path
     /// (`{"<eid>": {"send_uln", "receive_uln", "executor"}}`); a selected prover with no rows,
-    /// or LayerZero paths for other EIDs than the release's, is refused.
+    /// LayerZero paths for other EIDs than the release's, and paths without `layerzero_prover`
+    /// selected are refused.
     pub fn raw(
         &self,
         evm: &str,
@@ -352,9 +377,10 @@ impl Peers {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        let layerzero = match selected.contains(LAYERZERO_PROVER) {
-            true => self.layerzero_raw(evm, layerzero_paths)?,
-            false => String::new(),
+        let layerzero = match (selected.contains(LAYERZERO_PROVER), layerzero_paths) {
+            (true, _) => self.layerzero_raw(evm, layerzero_paths)?,
+            (false, "") => String::new(),
+            (false, _) => return Err(Error::UnselectedPaths),
         };
         let cctp = json!({
             "peers": self.cctp.iter().map(|peer| json!({
@@ -369,7 +395,7 @@ impl Peers {
     }
 
     fn layerzero_raw(&self, evm: &str, layerzero_paths: &str) -> Result<String, Error> {
-        let mut paths: BTreeMap<u32, Value> =
+        let paths: BTreeMap<u32, Value> =
             serde_json::from_str(layerzero_paths).map_err(|error| Error::InvalidPaths {
                 reason: error.to_string(),
             })?;
@@ -396,7 +422,7 @@ impl Peers {
                     "eid": peer.eid,
                     "address": peer.address.to_string(),
                     "chain_id": peer.chain_id,
-                    "path": paths.remove(&peer.eid).expect("every EID has a path"),
+                    "path": paths[&peer.eid],
                 })
             })
             .collect::<Vec<_>>();
@@ -435,7 +461,8 @@ mod tests {
         (&address.parse::<EvmAddress>().unwrap()).into()
     }
 
-    /// Base and Tron, as the EVM release's readiness check lists them.
+    /// Base and Tron, as the EVM release's readiness check lists them: rows hex-sorted, so Tron
+    /// (`0x22…`) before Base and EID 30420 (`d4760000`) before 30184 (`e8750000`).
     fn readiness() -> Vec<(&'static str, Vec<String>)> {
         let lz = |eid, address, chain_id| {
             row(&layerzero_prover::state::Peer {
@@ -444,11 +471,11 @@ mod tests {
                 chain_id,
             })
         };
-        vec![
-            (HYPER_PROVER, vec![row(&padded(SENDER)), row(&padded(TRON))]),
+        let rows = vec![
+            (HYPER_PROVER, vec![row(&padded(TRON)), row(&padded(SENDER))]),
             (
                 LAYERZERO_PROVER,
-                vec![lz(30184, SENDER, 8453), lz(30420, TRON, 728126428)],
+                vec![lz(30420, TRON, 728126428), lz(30184, SENDER, 8453)],
             ),
             (
                 CCTP_PROVER,
@@ -458,7 +485,10 @@ mod tests {
                     sender: padded(SENDER),
                 })],
             ),
-        ]
+        ];
+        assert!(rows.iter().all(|(_, rows)| rows.is_sorted()));
+
+        rows
     }
 
     fn path() -> Value {
@@ -529,12 +559,12 @@ mod tests {
             evm_release: None,
         };
         let path = path();
-        // What an operator used to type for these peers.
+        // What an operator used to type for these peers, in the release's row order.
         let typed = raw(
-            format!("{SENDER},{TRON}"),
+            format!("{TRON},{SENDER}"),
             json!({"peers": [
-                {"eid": 30184, "address": SENDER, "chain_id": 8453, "path": path},
                 {"eid": 30420, "address": TRON, "chain_id": 728126428, "path": path},
+                {"eid": 30184, "address": SENDER, "chain_id": 8453, "path": path},
             ]})
             .to_string(),
             json!({"peers": [{"domain": 6, "chain_id": 8453, "sender": SENDER}]}).to_string(),
@@ -692,13 +722,21 @@ mod tests {
             Err(Error::PathEids { missing, unexpected, .. })
                 if missing.is_empty() && unexpected == "30101"
         ));
-        // LayerZero not selected: no paths needed.
+        // LayerZero not selected: no paths needed, and paths given anyway are refused.
         let hyper_only = [HYPER_PROVER.to_owned()].into();
         assert!(peers.raw(EVM, "", &hyper_only).is_ok());
+        assert!(matches!(
+            peers.raw(EVM, &paths(&[30184, 30420]), &hyper_only),
+            Err(Error::UnselectedPaths)
+        ));
+        assert!(matches!(
+            peers.raw(EVM, "{", &all()),
+            Err(Error::InvalidPaths { .. })
+        ));
 
         let without_cctp = Peers {
             cctp: vec![],
-            ..peers
+            ..peers.clone()
         };
         assert!(matches!(
             without_cctp.raw(EVM, &paths(&[30184, 30420]), &all()),
@@ -706,6 +744,171 @@ mod tests {
                 program: CCTP_PROVER,
                 ..
             })
+        ));
+        [
+            (
+                HYPER_PROVER,
+                Peers {
+                    hyper_senders: vec![],
+                    ..peers.clone()
+                },
+            ),
+            (
+                LAYERZERO_PROVER,
+                Peers {
+                    layerzero: vec![],
+                    ..peers.clone()
+                },
+            ),
+        ]
+        .into_iter()
+        .for_each(|(empty, peers)| {
+            assert!(matches!(
+                peers.raw(EVM, &paths(&[30184, 30420]), &all()),
+                Err(Error::NoPeers { program, .. }) if program == empty
+            ));
+        });
+    }
+
+    /// Overwrites `SHA256SUMS` with `lines`.
+    fn checksums(directory: &Path, lines: &[String]) {
+        fs::write(directory.join(CHECKSUMS), lines.join("\n") + "\n").unwrap();
+    }
+
+    fn checksum_line(directory: &Path, file: &str) -> String {
+        format!(
+            "{}  {file}",
+            sha256_hex(&fs::read(directory.join(file)).unwrap())
+        )
+    }
+
+    #[test]
+    fn every_consumed_file_is_listed_once_with_its_hash() {
+        let directory = release();
+        let manifest = checksum_line(directory.path(), MANIFEST);
+        let ids = checksum_line(directory.path(), SVM_PROGRAM_IDS);
+        let stale = format!("{}  {SVM_PROGRAM_IDS}", "00".repeat(32));
+
+        checksums(directory.path(), std::slice::from_ref(&manifest));
+        assert!(matches!(
+            load_from(directory.path()),
+            Err(Error::Checksum {
+                file: SVM_PROGRAM_IDS
+            })
+        ));
+        // A second, matching entry beside a stale one does not vouch for the file.
+        checksums(directory.path(), &[manifest.clone(), stale, ids.clone()]);
+        assert!(matches!(
+            load_from(directory.path()),
+            Err(Error::Checksum {
+                file: SVM_PROGRAM_IDS
+            })
+        ));
+        checksums(
+            directory.path(),
+            &[manifest.clone(), manifest.clone(), ids.clone()],
+        );
+        assert!(matches!(
+            load_from(directory.path()),
+            Err(Error::Checksum { file: MANIFEST })
+        ));
+
+        // svm-program-ids.json replaced along with its SHA256SUMS line: the manifest still
+        // names the original.
+        let directory = release();
+        fs::write(directory.path().join(SVM_PROGRAM_IDS), b"{}").unwrap();
+        checksums(
+            directory.path(),
+            &[manifest, checksum_line(directory.path(), SVM_PROGRAM_IDS)],
+        );
+        assert!(matches!(
+            load_from(directory.path()),
+            Err(Error::Checksum {
+                file: SVM_PROGRAM_IDS
+            })
+        ));
+    }
+
+    #[test]
+    fn the_pin_must_name_this_repository_and_both_program_ids_files() {
+        let directory = release();
+        rewrite_manifest(directory.path(), |manifest| {
+            manifest["svm"]["repository"] = json!("someone/fork");
+        });
+        assert!(matches!(
+            load_from(directory.path()),
+            Err(Error::Repository { actual, .. }) if actual == "someone/fork"
+        ));
+
+        // The archived copy differs from the pinned hash, consistently with its checksums.
+        let directory = release();
+        let archived = [program_ids(), b"\n".to_vec()].concat();
+        fs::write(directory.path().join(SVM_PROGRAM_IDS), &archived).unwrap();
+        rewrite_manifest(directory.path(), |manifest| {
+            manifest["assets"][SVM_PROGRAM_IDS] = json!(sha256_hex(&archived));
+        });
+        assert!(matches!(
+            load_from(directory.path()),
+            Err(Error::ProgramIds { file, .. }) if file == SVM_PROGRAM_IDS
+        ));
+    }
+
+    #[test]
+    fn malformed_or_repeated_readiness_is_refused() {
+        let reject = |change: &dyn Fn(&mut Value)| {
+            let directory = release();
+            rewrite_manifest(directory.path(), change);
+            load_from(directory.path()).unwrap_err()
+        };
+        let lz_row = |eid: u32, padding: u8| {
+            let mut bytes = eid.to_le_bytes().to_vec();
+            bytes.extend([padding; 12]);
+            bytes.extend([0x11; 20]);
+            bytes.extend(1u64.to_le_bytes());
+            hex::encode(bytes)
+        };
+        let cctp_row = |padding: u8| {
+            let mut bytes = 6u32.to_le_bytes().to_vec();
+            bytes.extend(8453u64.to_le_bytes());
+            bytes.extend([padding; 12]);
+            bytes.extend([0x11; 20]);
+            hex::encode(bytes)
+        };
+        let row_error = |error: Error, program: &str| matches!(error, Error::Row { name, .. } if name == program);
+
+        // Wrong width, not hex, and non-zero padding at each layout's address offset.
+        assert!(row_error(
+            reject(&|m| m["svm"]["readiness"][1]["expected"] = json!(["00".repeat(43)])),
+            LAYERZERO_PROVER
+        ));
+        assert!(row_error(
+            reject(&|m| m["svm"]["readiness"][0]["expected"] = json!(["zz".repeat(32)])),
+            HYPER_PROVER
+        ));
+        assert!(row_error(
+            reject(&|m| m["svm"]["readiness"][1]["expected"] = json!([lz_row(30184, 1)])),
+            LAYERZERO_PROVER
+        ));
+        assert!(row_error(
+            reject(&|m| m["svm"]["readiness"][2]["expected"] = json!([cctp_row(1)])),
+            CCTP_PROVER
+        ));
+        assert!(matches!(
+            reject(&|m| {
+                m["svm"]["readiness"][1]["expected"] = json!([lz_row(30184, 0), lz_row(30184, 0)])
+            }),
+            Error::DuplicateEid { eid: 30184, .. }
+        ));
+        assert!(matches!(
+            reject(&|m| {
+                let hyper = m["svm"]["readiness"][0].clone();
+                m["svm"]["readiness"].as_array_mut().unwrap().push(hyper);
+            }),
+            Error::DuplicateReadiness { name, .. } if name == HYPER_PROVER
+        ));
+        assert!(matches!(
+            reject(&|m| m["svm"]["readiness"][0]["name"] = json!("ccip_prover")),
+            Error::UnknownProgram { name, .. } if name == "ccip_prover"
         ));
     }
 }

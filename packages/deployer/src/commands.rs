@@ -1357,7 +1357,7 @@ mod tests {
             programs: "intent_chainer".into(),
             inputs: InputArgs {
                 polymer_emitters: String::new(),
-                layerzero_paths: "not JSON".into(),
+                layerzero_paths: String::new(),
                 hyper_reserve_lamports: "not a number".into(),
                 layerzero_reserve_lamports: String::new(),
                 ..env.plan_args().inputs
@@ -1743,6 +1743,10 @@ mod tests {
         let env = Env::new();
         let args = PlanArgs {
             programs: HYPER_PROVER.into(),
+            inputs: InputArgs {
+                layerzero_paths: String::new(),
+                ..env.plan_args().inputs
+            },
             ..env.plan_args()
         };
         let mut chain = env.chain();
@@ -1991,6 +1995,30 @@ mod tests {
                 input: "layerzero_paths"
             }
         ));
+        assert!(matches!(
+            refused(InputArgs {
+                evm_assets: Some(env.path("evm")),
+                ..base()
+            }),
+            Error::MainnetOnlyInput {
+                input: "evm_assets"
+            }
+        ));
+    }
+
+    #[test]
+    fn mainnet_refuses_layerzero_paths_without_layerzero_prover() {
+        let env = Env::new();
+        let args = PlanArgs {
+            programs: HYPER_PROVER.into(),
+            ..env.plan_args()
+        };
+
+        assert!(matches!(
+            plan(&env.chain(), &args, &env.deployer.pubkey(), &mut Vec::new()).unwrap_err(),
+            Error::EvmRelease(evm_release::Error::UnselectedPaths)
+        ));
+        assert!(!env.path("plan.json").exists());
     }
 
     #[test]

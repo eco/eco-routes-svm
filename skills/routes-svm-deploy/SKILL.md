@@ -114,12 +114,14 @@ Hyperlane senders, LayerZero peers and CCTP peers are never operator inputs. The
    ```
 
    `svm` must equal `$VERSION` and `programIdsSha256` must equal the hash of this release's `program-ids.json`. For a local plan, download the three assets into `EVM_DIR` and pass `--evm-assets "$EVM_DIR"`, as the workflow does: `gh release download "v$EVM_VERSION" --repo eco/eco-routes --dir "$EVM_DIR" --pattern release-manifest.json --pattern SHA256SUMS --pattern svm-program-ids.json`. Before the chain is read, the plan checks:
-   - `release-manifest.json` and `svm-program-ids.json` match `SHA256SUMS`, and `svm-program-ids.json` matches the manifest's `assets` hash
+   - `release-manifest.json` and `svm-program-ids.json` each appear exactly once in `SHA256SUMS` with their hash, and `svm-program-ids.json` matches the manifest's `assets` hash
    - `manifest.version` equals `evm_version`
    - `svm.repository` is `eco/eco-routes-svm`, `svm.version` is `$VERSION`, and `svm.programIdsSha256` matches both `program-ids.json` files
    - each `svm.readiness` row names its prover's config PDA
 
-   It then decodes the peers from those rows. The plan summary prints `EVM/Tron peers from eco/eco-routes v<evm_version> (release-manifest.json sha256 …)`, and the plan hash covers that version and hash. When selecting `layerzero_prover`, `layerzero_paths` must name exactly the LayerZero EIDs of that release.
+   It then decodes the peers from those rows, rejecting a readiness name or LayerZero EID listed twice. The plan summary prints `EVM/Tron peers from eco/eco-routes v<evm_version> (release-manifest.json sha256 …)`, and the plan hash covers that version and hash. When selecting `layerzero_prover`, `layerzero_paths` must name exactly the LayerZero EIDs of that release; without `layerzero_prover` selected it must be empty.
+
+   Release trust (known limit, accepted for now): `SHA256SUMS` proves the EVM release files are consistent with each other, not who published them. Authenticity rests on who can edit `eco/eco-routes` releases, and a prerelease with a numeric tag is accepted too. Check that the release is a non-draft, non-prerelease (`gh release view "v$EVM_VERSION" --repo eco/eco-routes --json isDraft,isPrerelease`). Immutable releases are the planned fix.
 4. **Errors and the correct response.** The deployer prints the message; the variant is in `packages/deployer/src/commands.rs` (`commands::Error`) or `packages/deployer/src/evm_release.rs` (`evm_release::Error`, wrapped as `commands::Error::EvmRelease`). None of these errors is ever fixed by weakening the check.
 
 | Variant | Message starts with | Cause | Response |
@@ -131,11 +133,13 @@ Hyperlane senders, LayerZero peers and CCTP peers are never operator inputs. The
 | `evm_release::Error::ProgramIds` | `EVM release v<x> pins program-ids.json sha256 …, but … hashes to …` | This SVM release's program IDs are not the ones the EVM release was built against | Stop and report; do not re-derive IDs or edit `program-ids.json` |
 | `evm_release::Error::NoSvmPin`, `evm_release::Error::Repository` | `EVM release v<x> pins no SVM release`, `… pins SVM peers from …, not eco/eco-routes-svm` | That EVM release does not pin an SVM release of this repository | Choose the EVM release that pins `$VERSION` (rule 3); if none, stop and report |
 | `evm_release::Error::Read`, `evm_release::Error::Json` | `cannot read EVM release file …`, `EVM release file … is not valid` | Assets not downloaded into `EVM_DIR`, wrong directory, or a truncated file | Download the three assets into a fresh `EVM_DIR` (rule 3) and re-plan |
-| `evm_release::Error::Checksum`, `evm_release::Error::Version` | `EVM release file … is missing from SHA256SUMS or does not match it`, `the EVM release manifest is for v…, not v…` | Corrupt, partial or mismatched download | Re-download into a fresh `EVM_DIR` once; if it repeats, stop and report a possibly altered release |
+| `evm_release::Error::Checksum`, `evm_release::Error::Version` | `EVM release file … is missing from SHA256SUMS, listed more than once, or does not match it`, `the EVM release manifest is for v…, not v…` | Corrupt, partial, duplicated or mismatched download | Re-download into a fresh `EVM_DIR` once; if it repeats, stop and report a possibly altered release |
 | `evm_release::Error::ConfigAccount`, `evm_release::Error::Row`, `evm_release::Error::UnknownProgram` | `… lists <prover> peers for account …, not its config …`, `… lists a … peer row … that is not …`, `… lists peers for …, which this SVM release does not have` | The EVM release's readiness rows do not fit this SVM release | Stop and report; the EVM release must be fixed upstream |
 | `evm_release::Error::NoPeers` | `EVM release v<x> lists no peers for <program>` | The selected prover has no peers in that release | Drop it from the selection if authorized; otherwise stop and report |
 | `evm_release::Error::PathEids` | `layerzero_paths must name exactly the EIDs of EVM release v<x>: missing […], unexpected […]` | Paths JSON does not match the release's LayerZero peers | Add a reviewed path for each missing EID, remove each unexpected one, re-plan |
+| `evm_release::Error::DuplicateReadiness`, `evm_release::Error::DuplicateEid` | `EVM release v<x> lists the readiness of … more than once`, `… lists LayerZero EID … more than once` | Malformed manifest; the EVM release producer cannot emit this | Stop and report; the EVM release must be fixed upstream |
 | `evm_release::Error::InvalidPaths` | `invalid layerzero_paths JSON` | Malformed paths | Fix the JSON shape (`{"<eid>": {send_uln, receive_uln, executor}}`) and re-plan |
+| `evm_release::Error::UnselectedPaths` | `layerzero_paths is set but layerzero_prover is not selected` | Paths given for a plan that writes no LayerZero config | Clear `layerzero_paths` and re-plan; never add `layerzero_prover` just to consume them |
 
 Review normalized inputs, selected set, policy, dependency closure, genesis hash, deployer, observed bytecode/authority/configs, actions, funding and `plan_hash`:
 
@@ -157,7 +161,7 @@ Use the current plan estimate, not historical SOL spent. It includes program ren
 
 ## 4. Execute only the authorized workflow scope
 
-Read current `deploy.yml` and the release-tag script before dispatch. The dispatch workflow ref and checked-out deploy tag are different identities: choose an allowed, reviewed workflow ref, while the workflow checks out `deploy/v${VERSION}`. Confirm no same-cluster lifecycle run overlaps. One concurrency group covers Deploy/Finalize/Close; newer waiting runs can cancel older waiting runs.
+Read current `deploy.yml` and the release-tag script before dispatch. The dispatch ref and the deploy tag are different identities. `deploy.yml` (its input validation, including the devnet refusal) runs from the ref you dispatch. The deployer and `deploy-step.sh` come from `deploy/v${VERSION}`, which the workflow checks out. **Dispatch from `main`.** The `release` environment also allows `releases/*`, but a maintenance branch can carry an older `deploy.yml`. Never dispatch from a feature branch, a PR head or a tag. Deploy tags cut before the EVM-release deployer (`v3.4.0` and earlier) cannot plan mainnet: their deployer rejects `--evm-assets`. That needs a newer SVM release, not a workaround. Confirm no same-cluster lifecycle run overlaps. One concurrency group covers Deploy/Finalize/Close; newer waiting runs can cancel older waiting runs.
 A dispatch used only to inspect the plan must be rejected/cancelled at its pending environment gate by an authorized operator. Leaving it waiting retains the shared cluster concurrency slot and can block other lifecycle runs. Prefer local read-only planning when no execution is authorized.
 
 Only when dispatch is authorized, use the reviewed allowed `WORKFLOW_REF`, version, cluster and exact `PROGRAMS` selection. Add any required program-specific workflow inputs from the reviewed configuration; do not dispatch with missing setup inputs. The common dispatch arguments are:
