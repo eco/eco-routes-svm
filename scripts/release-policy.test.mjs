@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -29,30 +29,50 @@ function verify(cwd, name, version, baseline = '2.4.7', env = {}) {
   });
 }
 
-function freeze(cwd, pages, branch = 'main', version = '2.5.0', baseline = '2.4.7') {
+function releaseApi(cwd, pages) {
   writeFileSync(join(cwd, 'gh'), `#!/bin/sh
-[ "$1 $2 $3 $4" = "api --paginate repos/test/repo/releases?per_page=100 --jq" ] || exit 64
-[ "$RELEASE_PAGES" != null ] || { echo "API unavailable" >&2; exit 69; }
-printf "%s" "$RELEASE_PAGES" | jq -c '.[]' | jq -r 'map({draft: false, prerelease: false} + .) | '"$5"
+set -eu
+case "$*" in
+  "api --paginate repos/test/repo/releases?per_page=100 --jq "*)
+    [ "$RELEASE_PAGES" != null ] || { echo "API unavailable" >&2; exit 69; }
+    printf "%s" "$RELEASE_PAGES" | jq -c '.[]' | jq -r 'map({draft: false, prerelease: false} + .) | '"$5"
+    ;;
+  "api --method POST repos/test/repo/git/refs --input -") cat >> gh-post-body ;;
+  *) echo "Unexpected gh invocation: $*" >&2; exit 64 ;;
+esac
 `, { mode: 0o755 });
+  return {
+    PATH: `${cwd}:${process.env.PATH}`,
+    GITHUB_REPOSITORY: 'test/repo',
+    RELEASE_PAGES: JSON.stringify(pages),
+  };
+}
+
+function freeze(cwd, pages, branch = 'main', version = '2.5.0', baseline = '2.4.7') {
   const output = execFileSync(process.execPath, [policy, 'previous-line', `refs/heads/${branch}`, version, baseline], {
     cwd,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, PATH: `${cwd}:${process.env.PATH}`, GITHUB_REPOSITORY: 'test/repo', RELEASE_PAGES: JSON.stringify(pages) },
+    env: { ...process.env, ...releaseApi(cwd, pages) },
   });
   return output ? JSON.parse(output) : undefined;
 }
 
 const workflow = readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8');
 
+function runStep(name, cwd, env) {
+  const script = workflow.split(`\n      - name: ${name}\n`)[1].split('\n      - name:')[0]
+    .split('\n        run: |\n')[1];
+  return spawnSync('bash', ['-eo', 'pipefail', '-c', script], {
+    cwd, encoding: 'utf8', env: { ...process.env, ...env },
+  });
+}
+
 test('a real dispatch with nothing to publish fails, but a dry run reports no release', (t) => {
   const { cwd } = fixture(t);
   const summary = join(cwd, 'summary');
-  const script = workflow.split('\n      - name: Summarize no release\n')[1].split('\n      - name:')[0]
-    .split('\n        run: |\n')[1];
-  const run = (dryRun) => spawnSync('bash', ['-eo', 'pipefail', '-c', script], {
-    cwd, encoding: 'utf8', env: { ...process.env, DRY_RUN: dryRun, GITHUB_STEP_SUMMARY: summary },
+  const run = (dryRun) => runStep('Summarize no release', cwd, {
+    DRY_RUN: dryRun, GITHUB_STEP_SUMMARY: summary,
   });
   const real = run('false');
   assert.equal(real.status, 1);
@@ -64,6 +84,7 @@ test('a real dispatch with nothing to publish fails, but a dry run reports no re
 test('publication freezes the previous line before writing either tag', () => {
   const freeze = workflow.indexOf('\n      - name: Freeze superseded maintenance line\n');
   assert.ok(freeze >= 0 && freeze < workflow.indexOf('\n      - name: Tag program IDs\n'));
+  assert.ok(freeze < workflow.indexOf('\n      - name: Release\n'));
 });
 
 test('dry run and publish share one pinned semantic-release action', () => {
@@ -109,9 +130,11 @@ test('main can patch until the exact maintenance ref exists, then can only advan
 test('maintenance can only patch a reachable baseline from its own line', (t) => {
   const { cwd } = fixture(t);
   verify(cwd, 'releases/2.4.x', '2.4.8');
-  for (const [version, baseline] of [['2.5.0', '2.4.7'], ['3.0.0', '2.4.7'], ['2.4.1', '2.3.9'], ['1.0.0', null]]) {
+  for (const [version, baseline] of [['2.5.0', '2.4.7'], ['3.0.0', '2.4.7'], ['1.0.0', null]]) {
     assert.throws(() => verify(cwd, 'releases/2.4.x', version, baseline), /requires a patch/);
   }
+  verify(cwd, 'releases/2.3.x', '2.3.10', '2.3.9');
+  assert.throws(() => verify(cwd, 'releases/2.4.x', '2.3.10', '2.3.9'), /requires a patch on its own line/);
 });
 
 test('global version tags block collisions and real release must match the build plan', (t) => {
@@ -123,7 +146,7 @@ test('global version tags block collisions and real release must match the build
   }), /differs from the build plan/);
 });
 
-test('promotion freezes the numerically latest published patch, even off main', (t) => {
+test('the freeze step posts the highest published source tag on promotion and never on a patch', (t) => {
   const { cwd, git } = fixture(t);
   git('switch', '--detach', 'v2.4.7');
   git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-m', 'fix: hotfix');
@@ -134,7 +157,22 @@ test('promotion freezes the numerically latest published patch, even off main', 
     [{ tag_name: 'v2.4.19', draft: true }, { tag_name: 'v2.40.99' }, { tag_name: 'v2.4.9' }],
     [{ tag_name: 'v2.4.10' }, { tag_name: 'v2.4.22-rc.1' }, { tag_name: 'v2.4.25', prerelease: true }],
   ];
-  assert.deepEqual(freeze(cwd, pages), { ref: 'refs/heads/releases/2.4.x', sha: latestHead });
+  mkdirSync(join(cwd, 'scripts'));
+  copyFileSync(policy, join(cwd, 'scripts', 'release-policy.mjs'));
+  const api = releaseApi(cwd, pages);
+  const run = (version) => runStep('Freeze superseded maintenance line', cwd, {
+    ...api, GITHUB_REF: 'refs/heads/main', VERSION: version, BASELINE: '2.4.7',
+  });
+  const posted = join(cwd, 'gh-post-body');
+  const patch = run('2.4.8');
+  assert.equal(patch.status, 0, patch.stderr);
+  assert.throws(() => readFileSync(posted), { code: 'ENOENT' });
+
+  const promotion = run('2.5.0');
+  assert.equal(promotion.status, 0, promotion.stderr);
+  assert.deepEqual(JSON.parse(readFileSync(posted, 'utf8')), {
+    ref: 'refs/heads/releases/2.4.x', sha: latestHead,
+  });
 });
 
 test('only a fresh repository with the documented bootstrap tag may skip a tagged line', (t) => {

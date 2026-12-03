@@ -13,6 +13,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  SEMANTIC_RELEASE_VERSION: "25.0.9"
   RUST_VERSION: "1.97.1"
   ANCHOR_VERSION: "1.1.2"
   # Exact Solana CLI version for the Anchor tooling, which here only generates IDLs.
@@ -57,6 +58,7 @@ jobs:
         id: dry
         uses: cycjimmy/semantic-release-action@ad51787758d9654d5a75150a89a6fa9b3ccef95e # v8.1.4
         with:
+          semantic_version: ${{ env.SEMANTIC_RELEASE_VERSION }}
           branches: ${{ steps.branch.outputs.branches }}
           dry_run: true
         env:
@@ -236,6 +238,7 @@ jobs:
         if: steps.dry.outputs.new_release_published == 'true' && !inputs.dry_run
         uses: cycjimmy/semantic-release-action@ad51787758d9654d5a75150a89a6fa9b3ccef95e # v8.1.4
         with:
+          semantic_version: ${{ env.SEMANTIC_RELEASE_VERSION }}
           branches: ${{ steps.branch.outputs.branches }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
