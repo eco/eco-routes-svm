@@ -452,22 +452,16 @@ pub fn write_evm_release(
             "peers": {},
             "readiness": readiness,
         },
-        "assets": { "svm-program-ids.json": sha256(program_ids) },
     })
     .to_string();
-    let files = [
-        (crate::evm_release::MANIFEST, manifest.as_bytes()),
-        (crate::evm_release::SVM_PROGRAM_IDS, program_ids),
-    ];
-    let checksums = files
-        .iter()
-        .map(|(name, bytes)| format!("{}  {name}\n", sha256(bytes)))
-        .collect::<String>();
     std::fs::create_dir_all(directory).unwrap();
-    files
-        .iter()
-        .chain([&(crate::evm_release::CHECKSUMS, checksums.as_bytes())])
-        .for_each(|(name, bytes)| std::fs::write(directory.join(name), bytes).unwrap());
+    let name = crate::evm_release::MANIFEST;
+    std::fs::write(directory.join(name), &manifest).unwrap();
+    std::fs::write(
+        directory.join(crate::evm_release::CHECKSUMS),
+        format!("{}  {name}\n", sha256(manifest.as_bytes())),
+    )
+    .unwrap();
 }
 
 #[test]

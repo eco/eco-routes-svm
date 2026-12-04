@@ -136,7 +136,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release download "v${EVM_VERSION}" --repo eco/eco-routes --dir "$EVM_DIR" \
-            --pattern release-manifest.json --pattern SHA256SUMS --pattern svm-program-ids.json
+            --pattern release-manifest.json --pattern SHA256SUMS
 
       - name: Plan
         id: plan
@@ -194,7 +194,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release download "v${EVM_VERSION}" --repo eco/eco-routes --dir "$EVM_DIR" \
-            --pattern release-manifest.json --pattern SHA256SUMS --pattern svm-program-ids.json
+            --pattern release-manifest.json --pattern SHA256SUMS
 
       - name: Plan again and require the approved plan
         id: gate

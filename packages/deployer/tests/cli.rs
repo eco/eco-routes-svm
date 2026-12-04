@@ -132,20 +132,14 @@ fn evm_release(directory: &Path) {
                 },
             ],
         },
-        "assets": { "svm-program-ids.json": sha256(&ids) },
     })
     .to_string();
     let evm = directory.join("evm");
     fs::create_dir_all(&evm).unwrap();
     fs::write(evm.join("release-manifest.json"), &manifest).unwrap();
-    fs::write(evm.join("svm-program-ids.json"), &ids).unwrap();
     fs::write(
         evm.join("SHA256SUMS"),
-        format!(
-            "{}  release-manifest.json\n{}  svm-program-ids.json\n",
-            sha256(manifest.as_bytes()),
-            sha256(&ids)
-        ),
+        format!("{}  release-manifest.json\n", sha256(manifest.as_bytes())),
     )
     .unwrap();
 }

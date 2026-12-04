@@ -16,8 +16,6 @@ use crate::plan::{AGGREGATOR_PROVER, CCTP_PROVER, HYPER_PROVER, LAYERZERO_PROVER
 
 pub const MANIFEST: &str = "release-manifest.json";
 pub const CHECKSUMS: &str = "SHA256SUMS";
-/// The EVM release's copy of the pinned SVM release's `program-ids.json`.
-pub const SVM_PROGRAM_IDS: &str = "svm-program-ids.json";
 const SVM_REPOSITORY: &str = "eco/eco-routes-svm";
 /// Programs whose `init` writes EVM/Tron peers, and the aggregator, whose members they are.
 pub const EVM_PEERED_PROGRAMS: [&str; 4] = [
@@ -51,11 +49,10 @@ pub enum Error {
         deploying: String,
     },
     #[error(
-        "EVM release v{evm} pins program-ids.json sha256 {pinned}, but {file} hashes to {actual}"
+        "EVM release v{evm} pins program-ids.json sha256 {pinned}, but program-ids.json hashes to {actual}"
     )]
     ProgramIds {
         evm: String,
-        file: String,
         pinned: String,
         actual: String,
     },
@@ -131,7 +128,6 @@ pub struct Peers {
 struct Manifest {
     version: String,
     svm: Option<SvmPin>,
-    assets: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -156,10 +152,9 @@ struct ProgramId {
     address: String,
 }
 
-/// Reads the EVM release in `directory` (`release-manifest.json`, `SHA256SUMS` and
-/// `svm-program-ids.json`) and returns its peers once it is the release `evm_version`, its files
-/// match its checksums, and it pins exactly this SVM release (`svm_version` and the bytes of its
-/// `program-ids.json`). Each prover's rows must be for that prover's config account.
+/// Reads the EVM release manifest and verifies its checksum. Returns the peers only if the
+/// manifest matches `evm_version` and pins `svm_version` and the local `program-ids.json` bytes.
+/// Each prover's rows must be for that prover's config account.
 pub fn load(
     directory: &Path,
     evm_version: &str,
@@ -171,32 +166,25 @@ pub fn load(
         fs::read(&path).map_err(|source| Error::Read { path, source })
     };
     let manifest_bytes = read(MANIFEST)?;
-    let pinned_ids = read(SVM_PROGRAM_IDS)?;
-    let checksums = String::from_utf8_lossy(&read(CHECKSUMS)?).into_owned();
-    let listed = |file: &'static str, bytes: &[u8]| {
-        let hash = sha256_hex(bytes);
-        let entries = checksums
-            .lines()
-            .filter_map(|line| line.split_once("  "))
-            .filter(|(_, name)| *name == file)
-            .collect::<Vec<_>>();
-        match entries.as_slice() {
-            [(listed, _)] if *listed == hash => Ok(()),
-            _ => Err(Error::Checksum { file }),
-        }
-    };
-    listed(MANIFEST, &manifest_bytes)?;
-    listed(SVM_PROGRAM_IDS, &pinned_ids)?;
+    let manifest_sha256 = sha256_hex(&manifest_bytes);
+    let checksum_bytes = read(CHECKSUMS)?;
+    let checksums = String::from_utf8_lossy(&checksum_bytes);
+    let mut entries = checksums
+        .lines()
+        .filter_map(|line| line.split_once("  "))
+        .filter(|(_, name)| *name == MANIFEST);
+
+    if !matches!(entries.next(), Some((hash, _)) if hash == manifest_sha256)
+        || entries.next().is_some()
+    {
+        return Err(Error::Checksum { file: MANIFEST });
+    }
+
     let manifest: Manifest =
         serde_json::from_slice(&manifest_bytes).map_err(|source| Error::Json {
             path: directory.join(MANIFEST),
             source,
         })?;
-    if manifest.assets.get(SVM_PROGRAM_IDS) != Some(&sha256_hex(&pinned_ids)) {
-        return Err(Error::Checksum {
-            file: SVM_PROGRAM_IDS,
-        });
-    }
     let evm = manifest.version;
     if evm != evm_version {
         return Err(Error::Version {
@@ -220,20 +208,16 @@ pub fn load(
             deploying: svm_version.into(),
         });
     }
-    for (file, bytes) in [
-        ("program-ids.json", svm_program_ids),
-        (SVM_PROGRAM_IDS, pinned_ids.as_slice()),
-    ] {
-        let actual = sha256_hex(bytes);
-        if actual != pin.program_ids_sha256 {
-            return Err(Error::ProgramIds {
-                evm,
-                file: file.into(),
-                pinned: pin.program_ids_sha256,
-                actual,
-            });
-        }
+    let actual = sha256_hex(svm_program_ids);
+
+    if actual != pin.program_ids_sha256 {
+        return Err(Error::ProgramIds {
+            evm,
+            pinned: pin.program_ids_sha256,
+            actual,
+        });
     }
+
     let programs: BTreeMap<String, ProgramId> =
         serde_json::from_slice(svm_program_ids).map_err(|source| Error::Json {
             path: "program-ids.json".into(),
@@ -244,7 +228,7 @@ pub fn load(
     Ok((
         EvmRelease {
             version: evm,
-            manifest_sha256: sha256_hex(&manifest_bytes),
+            manifest_sha256,
         },
         peers,
     ))
@@ -525,15 +509,10 @@ mod tests {
             serde_json::from_slice(&fs::read(directory.join(MANIFEST)).unwrap()).unwrap();
         change(&mut manifest);
         let bytes = manifest.to_string();
-        let ids = fs::read(directory.join(SVM_PROGRAM_IDS)).unwrap();
         fs::write(directory.join(MANIFEST), &bytes).unwrap();
         fs::write(
             directory.join(CHECKSUMS),
-            format!(
-                "{}  {MANIFEST}\n{}  {SVM_PROGRAM_IDS}\n",
-                sha256_hex(bytes.as_bytes()),
-                sha256_hex(&ids)
-            ),
+            format!("{}  {MANIFEST}\n", sha256_hex(bytes.as_bytes())),
         )
         .unwrap();
     }
@@ -634,8 +613,9 @@ mod tests {
     }
 
     #[test]
-    fn the_pin_must_be_this_svm_release() {
+    fn the_manifest_pins_the_svm_version_and_local_program_ids_bytes() {
         let directory = release();
+        load_from(directory.path()).unwrap();
 
         assert!(matches!(
             load(directory.path(), EVM, "3.4.0", &program_ids()),
@@ -646,7 +626,8 @@ mod tests {
         reformatted.push(b'\n');
         assert!(matches!(
             load(directory.path(), EVM, SVM, &reformatted),
-            Err(Error::ProgramIds { file, .. }) if file == "program-ids.json"
+            Err(Error::ProgramIds { pinned, actual, .. })
+                if pinned == sha256_hex(&program_ids()) && actual == sha256_hex(&reformatted)
         ));
     }
 
@@ -775,62 +756,26 @@ mod tests {
         fs::write(directory.join(CHECKSUMS), lines.join("\n") + "\n").unwrap();
     }
 
-    fn checksum_line(directory: &Path, file: &str) -> String {
-        format!(
-            "{}  {file}",
-            sha256_hex(&fs::read(directory.join(file)).unwrap())
-        )
+    #[test]
+    fn the_manifest_is_listed_once_with_its_hash() {
+        let directory = release();
+        let manifest = format!(
+            "{}  {MANIFEST}",
+            sha256_hex(&fs::read(directory.path().join(MANIFEST)).unwrap())
+        );
+        let stale = format!("{}  {MANIFEST}", "00".repeat(32));
+
+        for lines in [vec![], vec![stale.clone()], vec![manifest, stale]] {
+            checksums(directory.path(), &lines);
+            assert!(matches!(
+                load_from(directory.path()),
+                Err(Error::Checksum { file: MANIFEST })
+            ));
+        }
     }
 
     #[test]
-    fn every_consumed_file_is_listed_once_with_its_hash() {
-        let directory = release();
-        let manifest = checksum_line(directory.path(), MANIFEST);
-        let ids = checksum_line(directory.path(), SVM_PROGRAM_IDS);
-        let stale = format!("{}  {SVM_PROGRAM_IDS}", "00".repeat(32));
-
-        checksums(directory.path(), std::slice::from_ref(&manifest));
-        assert!(matches!(
-            load_from(directory.path()),
-            Err(Error::Checksum {
-                file: SVM_PROGRAM_IDS
-            })
-        ));
-        // A second, matching entry beside a stale one does not vouch for the file.
-        checksums(directory.path(), &[manifest.clone(), stale, ids.clone()]);
-        assert!(matches!(
-            load_from(directory.path()),
-            Err(Error::Checksum {
-                file: SVM_PROGRAM_IDS
-            })
-        ));
-        checksums(
-            directory.path(),
-            &[manifest.clone(), manifest.clone(), ids.clone()],
-        );
-        assert!(matches!(
-            load_from(directory.path()),
-            Err(Error::Checksum { file: MANIFEST })
-        ));
-
-        // svm-program-ids.json replaced along with its SHA256SUMS line: the manifest still
-        // names the original.
-        let directory = release();
-        fs::write(directory.path().join(SVM_PROGRAM_IDS), b"{}").unwrap();
-        checksums(
-            directory.path(),
-            &[manifest, checksum_line(directory.path(), SVM_PROGRAM_IDS)],
-        );
-        assert!(matches!(
-            load_from(directory.path()),
-            Err(Error::Checksum {
-                file: SVM_PROGRAM_IDS
-            })
-        ));
-    }
-
-    #[test]
-    fn the_pin_must_name_this_repository_and_both_program_ids_files() {
+    fn the_pin_must_name_this_repository() {
         let directory = release();
         rewrite_manifest(directory.path(), |manifest| {
             manifest["svm"]["repository"] = json!("someone/fork");
@@ -838,18 +783,6 @@ mod tests {
         assert!(matches!(
             load_from(directory.path()),
             Err(Error::Repository { actual, .. }) if actual == "someone/fork"
-        ));
-
-        // The archived copy differs from the pinned hash, consistently with its checksums.
-        let directory = release();
-        let archived = [program_ids(), b"\n".to_vec()].concat();
-        fs::write(directory.path().join(SVM_PROGRAM_IDS), &archived).unwrap();
-        rewrite_manifest(directory.path(), |manifest| {
-            manifest["assets"][SVM_PROGRAM_IDS] = json!(sha256_hex(&archived));
-        });
-        assert!(matches!(
-            load_from(directory.path()),
-            Err(Error::ProgramIds { file, .. }) if file == SVM_PROGRAM_IDS
         ));
     }
 

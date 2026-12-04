@@ -84,8 +84,7 @@ pub struct InputArgs {
     /// required on mainnet, refused on devnet.
     #[arg(long, env = "EVM_VERSION", default_value = "")]
     pub evm_version: String,
-    /// Directory holding that release's `release-manifest.json`, `SHA256SUMS` and
-    /// `svm-program-ids.json`; mainnet only.
+    /// Directory holding that release's `release-manifest.json` and `SHA256SUMS`; mainnet only.
     #[arg(long)]
     pub evm_assets: Option<PathBuf>,
 }
