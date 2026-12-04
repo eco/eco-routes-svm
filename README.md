@@ -362,7 +362,7 @@ Proof rent comes from the `pda_payer` reserve because the EVM sender's options c
 - The executor and every DVN are named by their **config account**, never their program ID. LayerZero's executor program is `6doghB248px58JSSwG4qejQ46kFMW4AMj7vzJnWZHNZn`; the executor is its config PDA `["ExecutorConfig"]`, `AwrbHeCyniXaQhiJZkLhgWdUCteeWSGaSN1sTfLiY7xK`, which is what LayerZero's own default configs hold. A program ID there makes every send and quote fail. `plan` refuses any executor or DVN of a path it will write that is not its role's config PDA (`["ExecutorConfig"]` or `["DvnConfig"]` under an executable owner), and `plan-finalize` refuses `layerzero_prover` while a live path names one.
 - The lookup table recorded by `set_alt` must be frozen (authority removed) and complete (`required_alt_addresses`) before `set_alt`, which rejects anything else. After finalizing, `set_alt` can never replace it.
 
-**Finalization gate.** Before finalizing the program, run one real outbound `send_message` and one inbound executor delivery on every configured mainnet path, then read back every path's `Nonce`, send and receive library, and ULN send/receive and executor config. CI verifies the ULN302 `init_config`/`set_config` account tails, `SendParams`/`QuoteParams` and the `send` account head only against the mock endpoint. A devnet E2E against Base Sepolia (2026-10-08) exercised them against the real endpoint, ULN302, executor and DVN in both directions, but every mainnet path still needs its own run and read-back.
+**Finalization gate.** Before finalizing the program, run one real outbound `send_message` and one inbound executor delivery on every configured mainnet path, then read back every path's `Nonce`, send and receive library, and ULN send/receive and executor config. CI verifies the ULN302 `init_config`/`set_config` account tails, `SendParams`/`QuoteParams` and the `send` account head only against the mock endpoint. A one-off devnet E2E against Base Sepolia (2026-10-08) exercised them against the real endpoint, ULN302, executor and DVN in both directions. The `Deploy` workflow cannot repeat it: devnet now refuses `layerzero_prover`, which takes its peers only from a mainnet EVM release. Every mainnet path therefore needs its own run and read-back.
 
 `layerzero.rs` hand-mirrors LayerZero-v2@9c741e7f (endpoint and ULN IDs, big-endian seeds, discriminators, V2 executor types). The ignored `layerzero_prover_real` test (needs `LZ_ENDPOINT_SO`) checks it against the dumped endpoint binary.
 
@@ -386,7 +386,7 @@ EVM `Inbox.prove` batches toward Solana must stay at or below `MAX_PAIRS_PER_MES
 Query tail `[proof]`. Cleanup tail `[proof, rent_recipient]`: `close_proof` refunds the rent to the proof's claimant, who need not sign; any other recipient fails with `InvalidRentRecipient`. A cancelled or zero claimant is not payable (nobody controls the cancellation sentinel, and the zero key is the System Program), so its recipient must sign, and Portal and the aggregator forward that signer flag. A closer could still name a PDA that signs through duplicate-account flag sharing (for example Portal's `proof_closer`), which only forfeits the rent.
 
 #### Administration and finalization
-`init` is one-shot and gated on the program's upgrade authority. It writes at most `MAX_PEERS` (32) peers `{domain, chain_id, sender}`; past about 19 peers (21 if payer equals authority) it needs a v1 transaction. Finalizing the program fixes the peer set, so `init` must run first. The `Deploy` workflow sends it with every peer of its `cctp` input and reads the config back ([Deploying a release](#deploying-a-release)), and `Finalize` refuses `cctp_prover` until that config exists. A relayer builds the `receive_message` account list with `cctp::receive_message_instruction`, using the lookup table from `cctp::receive_lookup_table_addresses()`; the event-account rent is reclaimable after 5 days via Circle's `reclaim_event_account`, while `used_nonce` rent is not.
+`init` is one-shot and gated on the program's upgrade authority. It writes at most `MAX_PEERS` (32) peers `{domain, chain_id, sender}`; past about 19 peers (21 if payer equals authority) it needs a v1 transaction. Finalizing the program fixes the peer set, so `init` must run first. The mainnet `Deploy` workflow sends it with every CCTP peer of the pinned EVM release and reads the config back ([Deploying a release](#deploying-a-release)), and `Finalize` refuses `cctp_prover` until that config exists. A relayer builds the `receive_message` account list with `cctp::receive_message_instruction`, using the lookup table from `cctp::receive_lookup_table_addresses()`; the event-account rent is reclaimable after 5 days via Circle's `reclaim_event_account`, while `used_nonce` rent is not.
 
 ### Local-Prover Program
 
@@ -707,8 +707,8 @@ Runs on one cluster never overlap: a dispatch waits while another run on that cl
 
 **Prerequisites**
 
-- The release exists (`v<version>` and its `deploy/v<version>` tag) and the EVM provers it will trust are deployed, since their addresses are `init` inputs.
-- The workflows build the deployer and run `scripts/deploy-step.sh` from that `deploy/v<version>` tag, not from `main`: a release cut before this pipeline existed cannot use it, and a fix to the pipeline reaches deploys only through a new release.
+- The release exists (`v<version>` and its `deploy/v<version>` tag). On mainnet, a published `eco/eco-routes` release must pin this exact release: its `release-manifest.json` names this version under `svm.version` and the hash of this release's `program-ids.json` under `svm.programIdsSha256`. Its EVM/Tron contracts do not need to be deployed yet; their addresses are fixed by that release.
+- The workflows build the deployer and run `scripts/deploy-step.sh` from that `deploy/v<version>` tag, not from `main`: a release cut before this pipeline existed cannot use it, and a fix to the pipeline reaches deploys only through a new release. Each workflow file itself, including its input validation, runs from the ref it is dispatched from: dispatch from `main`. A deploy tag from before the EVM-release deployer (`v3.4.0` and earlier) cannot plan mainnet, since its deployer rejects `--evm-assets`.
 - GitHub environment `release` (shared with the release workflow and both clusters) allows `main` and `releases/*`, requires reviewers, and prevents self-review. The second job still needs approval after the plan is visible.
 - The deployer, `Cx92mzUNNr7mazZmuB5uTZtaYPNDFs6RwKVYF2hC7kH3`, holds SOL on the target cluster. A fresh deploy of every program takes about 20 SOL: about 16 SOL of program rent, locked for good once the programs are final, plus the largest buffer (refunded), the reserve top-ups and transaction fees, which grow with `compute_unit_price`. The plan step estimates this from the release and the chain and fails if the balance is short.
 - Environment secrets (approved job only): `PROGRAM_KEYPAIR_SECRET` (the release secret; deploy only) and `DEPLOYER_KEYPAIR` (JSON keypair; pays and is every new program's upgrade authority until it is finalized or closed).
@@ -721,69 +721,54 @@ Runs on one cluster never overlap: a dispatch waits while another run on that cl
 | `version` | Release version, no `v` |
 | `cluster` | `devnet` or `mainnet`; selects the Alchemy endpoint |
 | `programs` | `all` (default) or comma-separated lib names, e.g. `intent_chainer`. Unknown, duplicate, empty and policy-forbidden selections fail. Dependencies are validated read-only, never added to the write set |
-| `hyper_senders` | Comma-separated EVM addresses (`0x` + 20 bytes) of the EVM HyperProver |
-| `polymer_emitters` | Comma-separated EVM addresses of the EVM PolymerProver |
-| `layerzero` | JSON, see below |
-| `cctp` | JSON, see below |
+| `evm_version` | Mainnet, required: the `eco/eco-routes` release, no `v`, that pins this release. Every EVM/Tron peer comes from it. Devnet refuses it |
+| `polymer_emitters` | Comma-separated EVM addresses of the EVM PolymerProver. The EVM release deploys no Polymer prover, so this stays an input |
+| `layerzero_paths` | Mainnet with `layerzero_prover` selected: JSON, one Solana-side path per LayerZero peer of the EVM release, see below. Must be empty otherwise; devnet refuses it |
 | `hyper_reserve_lamports`, `layerzero_reserve_lamports` | Top-ups for each prover's `pda_payer`, default `0`. Only the shortfall is sent; a balance is never reduced. The plan fails unless the LayerZero reserve covers the endpoint and ULN accounts its paths still need (about 0.036 SOL per peer) and stays rent-exempt; the summary shows both |
 | `compute_unit_price` | Micro-lamports per compute unit, default `0` (none). Program deploys take it per compute unit; `apply` turns it into each v1 transaction's priority fee, price × 1.4M compute units. Part of the plan hash, and the funding estimate includes the priority fees it adds; deploy and `apply` take it from the plan |
 
-Only selected programs require configuration inputs. Inputs for a selected program that is already live are not written, but are still hashed and compared with its on-chain config. The plan also rejects any selected input the program's own `init` would: more than 20 hyper senders or Polymer emitters, a LayerZero peer with a zero `eid`, `chain_id` or address, or a `chain_id` another peer already uses, and a CCTP peer set that `cctp_prover`'s `init` would refuse (see `cctp` below).
+**EVM/Tron peers.** Both mainnet jobs download `release-manifest.json` and `SHA256SUMS` from the published `eco/eco-routes` release `v<evm_version>`. Before reading the chain, the plan verifies the manifest against `SHA256SUMS` and checks that `svm.repository` and `svm.version` pin this SVM release and `svm.programIdsSha256` matches its local `program-ids.json`. The Hyperlane senders, LayerZero peers (`eid`, address, `chain_id`) and CCTP peers (`domain`, `chain_id`, sender) come from the manifest's `svm.readiness` rows. These are the expected values the EVM release gate checked before publishing. Each prover's rows must name that prover's config account. The plan binds the EVM version and manifest hash; changing the manifest before the approved job re-plans changes the hash and stops the run.
 
-`layerzero` lists one peer per EVM chain. `required_dvn_count` must equal `required_dvns`; `optional_dvn_count` `255` means no optional DVNs (`0` would fall back to LayerZero's defaults and is rejected). DVN lists must be strictly ascending by public key, or the plan is rejected:
+**Devnet** has no EVM release, so it refuses `hyper_prover`, `layerzero_prover`, `cctp_prover` and `aggregator_prover` (whose members they are) before reading the chain, and refuses `evm_version` and `layerzero_paths`. `programs=all` includes those provers, so on devnet it always fails; select the peerless programs explicitly, e.g. `portal,intent_chainer,local_prover,flash_fulfiller,proof_helper,polymer_prover`.
+
+Only selected programs require configuration inputs. Inputs for a selected program that is already live are not written, but are still hashed and compared with its on-chain config. The plan also rejects any selected peer set the program's own `init` would: more than 20 hyper senders or Polymer emitters, a LayerZero peer with a zero `eid`, `chain_id` or address, or a `chain_id` another peer already uses, and a CCTP peer set that `cctp_prover`'s `init` would refuse (domain 5, Solana's own; a zero or Solana `chain_id`; a zero sender; a repeated domain or `chain_id`; more than 32 peers).
+
+`layerzero_paths` maps each LayerZero EID of the EVM release to its path and must name exactly those EIDs. `required_dvn_count` must equal `required_dvns`; `optional_dvn_count` `255` means no optional DVNs (`0` would fall back to LayerZero's defaults and is rejected). DVN lists must be strictly ascending by public key, or the plan is rejected:
 
 ```json
 {
-  "peers": [
-    {
-      "eid": 30184,
-      "address": "0x1111111111111111111111111111111111111111",
-      "chain_id": 8453,
-      "path": {
-        "send_uln": {
-          "confirmations": 15,
-          "required_dvn_count": 2,
-          "optional_dvn_count": 255,
-          "optional_dvn_threshold": 0,
-          "required_dvns": [
-            "11111111111111111111111111111112",
-            "11111111111111111111111111111113"
-          ],
-          "optional_dvns": []
-        },
-        "receive_uln": {
-          "confirmations": 15,
-          "required_dvn_count": 2,
-          "optional_dvn_count": 255,
-          "optional_dvn_threshold": 0,
-          "required_dvns": [
-            "11111111111111111111111111111112",
-            "11111111111111111111111111111113"
-          ],
-          "optional_dvns": []
-        },
-        "executor": {
-          "max_message_size": 10000,
-          "executor": "11111111111111111111111111111114"
-        }
-      }
+  "30184": {
+    "send_uln": {
+      "confirmations": 15,
+      "required_dvn_count": 2,
+      "optional_dvn_count": 255,
+      "optional_dvn_threshold": 0,
+      "required_dvns": [
+        "11111111111111111111111111111112",
+        "11111111111111111111111111111113"
+      ],
+      "optional_dvns": []
+    },
+    "receive_uln": {
+      "confirmations": 15,
+      "required_dvn_count": 2,
+      "optional_dvn_count": 255,
+      "optional_dvn_threshold": 0,
+      "required_dvns": [
+        "11111111111111111111111111111112",
+        "11111111111111111111111111111113"
+      ],
+      "optional_dvns": []
+    },
+    "executor": {
+      "max_message_size": 10000,
+      "executor": "11111111111111111111111111111114"
     }
-  ]
+  }
 }
 ```
 
-The addresses above are placeholders; use the DVN and executor addresses LayerZero publishes for the Solana pathway to that peer, taking each worker's config account rather than its program (mainnet executor: `AwrbHeCyniXaQhiJZkLhgWdUCteeWSGaSN1sTfLiY7xK`; a DVN's config is what LayerZero's default ULN configs list). `plan` checks each one on chain.
-
-`cctp` lists one peer per EVM chain, 1 to 32 of them: its CCTP `domain` (0 is Ethereum), its EVM `chain_id`, and `sender`, the EVM `CCTPProver` address as `0x` + 20 bytes (left-padded to 32) or `0x` + 32 bytes. The plan rejects domain 5 (Solana's own), a zero or Solana `chain_id` (either cluster's), a zero `sender`, and a domain or `chain_id` another peer already uses. `init` carries every peer in one v1 transaction (32 peers fit; past about 19 they would not fit a v0 one):
-
-```json
-{
-  "peers": [
-    { "domain": 0, "chain_id": 1, "sender": "0x1111111111111111111111111111111111111111" },
-    { "domain": 6, "chain_id": 8453, "sender": "0x1111111111111111111111111111111111111111" }
-  ]
-}
-```
+The addresses above are placeholders; use the DVN and executor addresses LayerZero publishes for the Solana pathway to that peer, taking each worker's config account rather than its program (mainnet executor: `AwrbHeCyniXaQhiJZkLhgWdUCteeWSGaSN1sTfLiY7xK`; a DVN's config is what LayerZero's default ULN configs list). `plan` checks each one on chain. `cctp_prover`'s `init` carries every peer in one v1 transaction (32 peers fit; past about 19 they would not fit a v0 one).
 
 **1. Plan.** Dispatch the workflow with the inputs and `programs`. The `plan` job checks selected release assets against `program-ids.json`, refuses an RPC whose genesis hash differs from the selected cluster's, and validates selected programs plus their dependency closure against the chain. Unselected dependencies must already be deployed with matching bytecode; a missing or incompatible dependency fails before any write. The summary shows selected actions, the deployer's address, balance and estimated cost. Nothing is written on chain. Insufficient funding fails before approval; fund the deployer and dispatch again.
 

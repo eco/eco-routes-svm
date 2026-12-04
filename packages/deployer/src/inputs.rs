@@ -10,6 +10,7 @@ use layerzero_prover::layerzero::{ExecutorConfig, UlnConfig};
 use layerzero_prover::state::{Peer, Store, MAX_PEERS};
 use serde::{de, Deserialize, Deserializer, Serialize};
 
+use crate::evm_release::EvmRelease;
 use crate::plan::{
     CCTP_PROVER, HYPER_PROVER, LAYERZERO_PROVER, POLYMER_PROVER, PROGRAMS_WITH_INIT,
 };
@@ -60,7 +61,8 @@ pub enum Error {
     },
 }
 
-/// The workflow's string inputs, exactly as supplied.
+/// The plan's inputs as text, as `apply` re-reads them from `plan.json`. On mainnet
+/// `hyper_senders`, `layerzero` and `cctp` are derived from the pinned EVM release, never typed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RawInputs {
     pub hyper_senders: String,
@@ -70,6 +72,9 @@ pub struct RawInputs {
     pub hyper_reserve_lamports: String,
     pub layerzero_reserve_lamports: String,
     pub compute_unit_price: String,
+    /// The EVM release the peers came from; none on devnet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evm_release: Option<EvmRelease>,
 }
 
 #[derive(Debug, Clone)]
@@ -82,6 +87,7 @@ pub struct Inputs {
     pub layerzero_reserve_lamports: u64,
     /// Micro-lamports per compute unit on every deploy and `apply` transaction.
     pub compute_unit_price: u64,
+    pub evm_release: Option<EvmRelease>,
 }
 
 #[derive(Debug, Clone)]
@@ -128,6 +134,7 @@ impl Inputs {
             hyper_reserve_lamports,
             layerzero_reserve_lamports,
             compute_unit_price,
+            evm_release,
         } = raw;
 
         let hyper_senders = if selected.contains(HYPER_PROVER) {
@@ -183,7 +190,19 @@ impl Inputs {
                     value: compute_unit_price.clone(),
                 }
             })?,
+            evm_release,
         })
+    }
+}
+
+impl EvmAddress {
+    /// The address a 32-byte EVM peer carries, if its first 12 bytes are zero.
+    pub fn from_padded(bytes: &[u8]) -> Option<Self> {
+        let (padding, address) = bytes.split_at_checked(32 - EVM_ADDRESS_LEN)?;
+        match bytes.len() == 32 && padding.iter().all(|byte| *byte == 0) {
+            true => address.try_into().ok().map(Self),
+            false => None,
+        }
     }
 }
 
@@ -642,6 +661,7 @@ mod tests {
             hyper_reserve_lamports: "1000000".into(),
             layerzero_reserve_lamports: "2000000".into(),
             compute_unit_price: "0".into(),
+            evm_release: None,
         }
     }
 

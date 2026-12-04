@@ -88,7 +88,7 @@ test("deploy workflow rejects a malformed compute_unit_price before anything run
   const validates = (computeUnitPrice) =>
     spawnSync("bash", ["-c", script], {
       encoding: "utf8",
-      env: { ...process.env, DEPLOYER: "Deployer", VERSION: "1.2.3", PROGRAMS: "all", COMPUTE_UNIT_PRICE: computeUnitPrice },
+      env: { ...process.env, DEPLOYER: "Deployer", VERSION: "1.2.3", PROGRAMS: "all", COMPUTE_UNIT_PRICE: computeUnitPrice, CLUSTER: "mainnet", EVM_VERSION: "1.4.0" },
     }).status === 0;
 
   ["0", "5", "9999999999999999999"].forEach((value) => assert.ok(validates(value), value));
@@ -97,7 +97,7 @@ test("deploy workflow rejects a malformed compute_unit_price before anything run
   );
   const unset = spawnSync("bash", ["-c", script], {
     encoding: "utf8",
-    env: { ...process.env, DEPLOYER: "", VERSION: "1.2.3", PROGRAMS: "all", COMPUTE_UNIT_PRICE: "0" },
+    env: { ...process.env, DEPLOYER: "", VERSION: "1.2.3", PROGRAMS: "all", COMPUTE_UNIT_PRICE: "0", CLUSTER: "mainnet", EVM_VERSION: "1.4.0" },
   });
   assert.notEqual(unset.status, 0);
   assert.match(unset.stderr, /DEPLOYER_ADDRESS/);
@@ -358,7 +358,7 @@ for (const name of ["deploy.yml", "finalize.yml", "close.yml"]) {
     const validates = (programs) =>
       spawnSync("bash", ["-c", script], {
         encoding: "utf8",
-        env: { ...process.env, DEPLOYER: "Deployer", VERSION: "1.2.3", PROGRAMS: programs, COMPUTE_UNIT_PRICE: "0" },
+        env: { ...process.env, DEPLOYER: "Deployer", VERSION: "1.2.3", PROGRAMS: programs, COMPUTE_UNIT_PRICE: "0", CLUSTER: "mainnet", EVM_VERSION: "1.4.0" },
       }).status === 0;
 
     ["all", "hyper_prover", "aggregator_prover,hyper_prover"].forEach((value) => assert.ok(validates(value), value));
@@ -367,6 +367,38 @@ for (const name of ["deploy.yml", "finalize.yml", "close.yml"]) {
     );
   });
 }
+
+// A deploy tag cut before the EVM-release deployer would plan peered provers on devnet, so the
+// workflow (which comes from the dispatched ref, not the tag) refuses them itself.
+test("deploy workflow refuses peered provers and EVM inputs on devnet before checkout", () => {
+  const script = firstStepScript(workflow("deploy.yml"));
+  const run = (env) =>
+    spawnSync("bash", ["-c", script], {
+      encoding: "utf8",
+      env: { ...process.env, DEPLOYER: "Deployer", VERSION: "1.2.3", COMPUTE_UNIT_PRICE: "0", EVM_VERSION: "", LAYERZERO_PATHS: "", ...env },
+    });
+  const devnet = (programs, env = {}) => run({ CLUSTER: "devnet", PROGRAMS: programs, ...env });
+
+  ["portal,intent_chainer,local_prover,flash_fulfiller,proof_helper,polymer_prover", "intent_chainer"].forEach(
+    (programs) => assert.equal(devnet(programs).status, 0, programs),
+  );
+  ["all", "hyper_prover", "intent_chainer,layerzero_prover", "cctp_prover", "portal,aggregator_prover"].forEach(
+    (programs) => {
+      const result = devnet(programs);
+      assert.notEqual(result.status, 0, programs);
+      assert.match(result.stderr, /^devnet cannot deploy /, programs);
+    },
+  );
+  [{ EVM_VERSION: "1.4.0" }, { LAYERZERO_PATHS: "{}" }].forEach((env) => {
+    const result = devnet("intent_chainer", env);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /mainnet-only/);
+  });
+
+  assert.equal(run({ CLUSTER: "mainnet", PROGRAMS: "all", EVM_VERSION: "1.4.0" }).status, 0);
+  assert.match(run({ CLUSTER: "mainnet", PROGRAMS: "intent_chainer" }).stderr, /mainnet needs evm_version/);
+  assert.notEqual(run({ CLUSTER: "testnet", PROGRAMS: "intent_chainer" }).status, 0);
+});
 
 // Runs `deploy-step.sh <command>` on a plan log and returns its status, outputs and summary.
 const planLogStep = (command, planHash, log) => {

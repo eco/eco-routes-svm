@@ -4,6 +4,7 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
+use anchor_lang::AnchorSerialize;
 use common::litesvm_chain::LitesvmChain;
 use common::{Context, DVN, EXECUTOR, RELEASE_PROGRAMS};
 use deployer::cli::{ActionKind, ActionsArgs, ApplyArgs, ChainArgs, InputArgs, PlanArgs, ReadArgs};
@@ -57,6 +58,7 @@ fn chain_args() -> ChainArgs {
     }
 }
 
+/// Mainnet, with every EVM/Tron peer taken from the EVM release `evm_release` writes.
 fn plan_args(directory: &Path, deployer: Pubkey) -> PlanArgs {
     let uln = format!(
         r#"{{"confirmations":15,"required_dvn_count":1,"optional_dvn_count":255,"optional_dvn_threshold":0,"required_dvns":["{DVN}"],"optional_dvns":[]}}"#
@@ -65,7 +67,7 @@ fn plan_args(directory: &Path, deployer: Pubkey) -> PlanArgs {
     PlanArgs {
         programs: "all".into(),
         version: "0.0.1".into(),
-        cluster: Cluster::Devnet,
+        cluster: Cluster::Mainnet,
         program_ids: directory.join("program-ids.json"),
         assets: directory.into(),
         out: directory.join("plan.json"),
@@ -75,17 +77,71 @@ fn plan_args(directory: &Path, deployer: Pubkey) -> PlanArgs {
             deployer,
         },
         inputs: InputArgs {
-            hyper_senders: SENDER.into(),
             polymer_emitters: SENDER.into(),
-            layerzero: format!(
-                r#"{{"peers":[{{"eid":30184,"address":"{SENDER}","chain_id":30184,"path":{{"send_uln":{uln},"receive_uln":{uln},"executor":{{"max_message_size":10000,"executor":"{EXECUTOR}"}}}}}}]}}"#
+            layerzero_paths: format!(
+                r#"{{"30184":{{"send_uln":{uln},"receive_uln":{uln},"executor":{{"max_message_size":10000,"executor":"{EXECUTOR}"}}}}}}"#
             ),
-            cctp: format!(r#"{{"peers":[{{"domain":0,"chain_id":1,"sender":"{SENDER}"}}]}}"#),
             hyper_reserve_lamports: "1000000".into(),
             layerzero_reserve_lamports: "1000000000".into(),
             compute_unit_price: "0".into(),
+            evm_version: "1.4.0".into(),
+            evm_assets: Some(directory.join("evm")),
         },
     }
+}
+
+/// An EVM release `1.4.0` pinning SVM `0.0.1` and the `program-ids.json` in `directory`, with
+/// `SENDER` as the Hyperlane sender, the LayerZero peer (eid 30184) and the CCTP peer (domain 0).
+fn evm_release(directory: &Path) {
+    let sha256 = |bytes: &[u8]| hex::encode(solana_sha256_hasher::hash(bytes).to_bytes());
+    let row = |value: &dyn Fn(&mut Vec<u8>)| {
+        let mut data = Vec::new();
+        value(&mut data);
+        hex::encode(data)
+    };
+    let sender: eco_svm_std::Bytes32 = (&SENDER.parse::<deployer::EvmAddress>().unwrap()).into();
+    let ids = fs::read(directory.join("program-ids.json")).unwrap();
+    let config = |seed: &[u8], program: &Pubkey| {
+        Pubkey::find_program_address(&[seed], program).0.to_string()
+    };
+    let manifest = serde_json::json!({
+        "version": "1.4.0",
+        "svm": {
+            "repository": "eco/eco-routes-svm",
+            "version": "0.0.1",
+            "programIdsSha256": sha256(&ids),
+            "readiness": [
+                {
+                    "name": HYPER_PROVER,
+                    "key": config(hyper_prover::state::CONFIG_SEED, &hyper_prover::ID),
+                    "expected": [row(&|data| sender.serialize(data).unwrap())],
+                },
+                {
+                    "name": LAYERZERO_PROVER,
+                    "key": config(layerzero_prover::state::STORE_SEED, &layerzero_prover::ID),
+                    "expected": [row(&|data| layerzero_prover::state::Peer {
+                        eid: 30184, address: sender, chain_id: 30184,
+                    }.serialize(data).unwrap())],
+                },
+                {
+                    "name": CCTP_PROVER,
+                    "key": config(cctp_prover::state::CONFIG_SEED, &cctp_prover::ID),
+                    "expected": [row(&|data| cctp_prover::state::Peer {
+                        domain: 0, chain_id: 1, sender,
+                    }.serialize(data).unwrap())],
+                },
+            ],
+        },
+    })
+    .to_string();
+    let evm = directory.join("evm");
+    fs::create_dir_all(&evm).unwrap();
+    fs::write(evm.join("release-manifest.json"), &manifest).unwrap();
+    fs::write(
+        evm.join("SHA256SUMS"),
+        format!("{}  release-manifest.json\n", sha256(manifest.as_bytes())),
+    )
+    .unwrap();
 }
 
 fn apply_args(directory: &Path) -> ApplyArgs {
@@ -123,6 +179,7 @@ fn plan_then_deploy_then_apply_agree_on_the_hash() {
         .map(|slot| (slot, Hash::default()))
         .collect();
     context.set_sysvar(&SlotHashes::new(&slot_hashes));
+    context.genesis_hash = Cluster::Mainnet.genesis_hash();
 
     let directory = TempDir::new().unwrap();
     let deployed: Vec<_> = programs()
@@ -150,17 +207,18 @@ fn plan_then_deploy_then_apply_agree_on_the_hash() {
         format!("{{{ids}}}"),
     )
     .unwrap();
+    evm_release(directory.path());
     programs()
         .iter()
         .zip(&deployed)
         .for_each(|((name, program), [(_, programdata), _])| {
             fs::write(
-                directory.path().join(format!("{name}.devnet.so")),
+                directory.path().join(format!("{name}.mainnet.so")),
                 release_binary(programdata),
             )
             .unwrap();
             fs::write(
-                directory.path().join(format!("{name}.devnet.json")),
+                directory.path().join(format!("{name}.mainnet.json")),
                 format!(r#"{{"address":"{program}","metadata":{{"name":"{name}"}}}}"#),
             )
             .unwrap();
@@ -314,17 +372,19 @@ fn selected_chainer_deploy_apply_and_idl_leave_inherited_programs_untouched() {
     chainer_accounts.iter().for_each(|(address, _)| {
         context.set_account(*address, Account::default()).unwrap();
     });
+    // Devnet: the chainer needs no EVM/Tron peer, so it plans without an EVM release.
     let args = PlanArgs {
         version: "3.1.0".into(),
+        cluster: Cluster::Devnet,
         programs: "intent_chainer".into(),
         inputs: InputArgs {
-            hyper_senders: String::new(),
             polymer_emitters: "unused".into(),
-            layerzero: "unused".into(),
-            cctp: String::new(),
+            layerzero_paths: String::new(),
             hyper_reserve_lamports: "unused".into(),
             layerzero_reserve_lamports: "unused".into(),
             compute_unit_price: "0".into(),
+            evm_version: String::new(),
+            evm_assets: None,
         },
         ..plan_args(directory.path(), deployer.pubkey())
     };
