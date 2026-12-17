@@ -117,27 +117,43 @@ impl Configs {
         ]
     }
 
+    /// Peers, senders and emitters compare as sets, as the EVM release gate compares them, so
+    /// an account initialized in another order still matches. The aggregator's members stay
+    /// ordered: their order is the on-chain config order.
     fn compare(
         &self,
         expected: &Self,
         absent_passes: bool,
         selected: impl Fn(&str) -> bool,
     ) -> Result<(), Mismatch> {
+        let normalized = |program: &str, values: Option<Vec<String>>| match program {
+            AGGREGATOR_PROVER => values,
+            _ => values.map(|mut values| {
+                values.sort_unstable();
+                values
+            }),
+        };
+
         self.entries()
             .into_iter()
             .zip(expected.entries())
             .filter(|((program, _), _)| selected(program))
-            .try_for_each(
-                |((program, actual), (_, expected))| match (&actual, &expected) {
-                    (None, _) if absent_passes => Ok(()),
-                    (actual, expected) if actual == expected => Ok(()),
-                    _ => Err(Mismatch {
-                        program,
-                        expected: describe(&expected),
-                        actual: describe(&actual),
-                    }),
-                },
-            )
+            .map(|((program, actual), (_, expected))| {
+                (
+                    program,
+                    normalized(program, actual),
+                    normalized(program, expected),
+                )
+            })
+            .try_for_each(|(program, actual, expected)| match (&actual, &expected) {
+                (None, _) if absent_passes => Ok(()),
+                (actual, expected) if actual == expected => Ok(()),
+                _ => Err(Mismatch {
+                    program,
+                    expected: describe(&expected),
+                    actual: describe(&actual),
+                }),
+            })
     }
 }
 
@@ -381,5 +397,52 @@ mod tests {
         let configs = read(&setup.chain, &plan.release).unwrap();
 
         goldie::assert!(configs.to_string());
+    }
+
+    #[test]
+    fn peers_compare_as_sets_but_aggregator_members_in_order() {
+        let [one, two] = [1, 2].map(|byte| Bytes32::from([byte; 32]));
+        let peer = |eid| Peer {
+            eid,
+            address: one,
+            chain_id: u64::from(eid),
+        };
+        let cctp = |domain| cctp_prover::state::Peer {
+            domain,
+            chain_id: u64::from(domain) + 1,
+            sender: two,
+        };
+        let [first, second] = [Pubkey::new_unique(), Pubkey::new_unique()];
+        fn order<T>(mut values: Vec<T>, reversed: bool) -> Option<Vec<T>> {
+            if reversed {
+                values.reverse();
+            }
+            Some(values)
+        }
+        let configs = |reversed: bool| Configs {
+            hyper_senders: order(vec![one, two], reversed),
+            polymer_emitters: order(vec![one, two], reversed),
+            layerzero_peers: order(vec![peer(30420), peer(30184)], reversed),
+            cctp_peers: order(vec![cctp(0), cctp(6)], reversed),
+            ..Configs::default()
+        };
+
+        assert!(configs(true).deviation(&configs(false)).is_ok());
+        assert!(configs(true).conflict(&configs(false)).is_ok());
+
+        let members = |provers: Vec<Pubkey>| Configs {
+            aggregator_provers: Some(provers),
+            ..Configs::default()
+        };
+        let mismatch = members(vec![second, first])
+            .deviation(&members(vec![first, second]))
+            .unwrap_err();
+        assert_eq!(mismatch.program, AGGREGATOR_PROVER);
+
+        let missing = Configs {
+            hyper_senders: Some(vec![one]),
+            ..Configs::default()
+        };
+        assert!(missing.deviation(&configs(false)).is_err());
     }
 }

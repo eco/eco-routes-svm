@@ -13,6 +13,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  SEMANTIC_RELEASE_VERSION: "25.0.9"
   RUST_VERSION: "1.97.1"
   ANCHOR_VERSION: "1.1.2"
   # Exact Solana CLI version for the Anchor tooling, which here only generates IDLs.
@@ -42,7 +43,49 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      # The policy selects a normal branch for early hotfixes and a maintenance range
+      # for older lines so their patches do not replace the GitHub Latest release.
+      - name: Select release branch
+        id: branch
+        run: node scripts/release-policy.mjs branches "$GITHUB_REF"
+
+      - name: Compute next version (dry run)
+        id: dry
+        uses: cycjimmy/semantic-release-action@ad51787758d9654d5a75150a89a6fa9b3ccef95e # v8.1.4
+        with:
+          semantic_version: ${{ env.SEMANTIC_RELEASE_VERSION }}
+          branches: ${{ steps.branch.outputs.branches }}
+          dry_run: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check prior publication before freezing the line
+        if: steps.dry.outputs.new_release_published == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.dry.outputs.new_release_version }}
+          BASELINE: ${{ steps.dry.outputs.last_release_version }}
+        run: |
+          node scripts/release-policy.mjs previous-line "$GITHUB_REF" "$VERSION" "$BASELINE" > /dev/null
+
+      - name: Summarize no release
+        if: steps.dry.outputs.new_release_published != 'true'
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [ "$DRY_RUN" != true ]; then
+            echo "::error::No new release to publish. If a previous attempt pushed tags, inspect its release state before retrying."
+            exit 1
+          fi
+          echo "## No release: no releasable commits since the last tag" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Setup Rust
+        if: steps.dry.outputs.new_release_published == 'true'
         uses: ./.github/actions/setup-rust
         with:
           rust-version: ${{ env.RUST_VERSION }}
@@ -51,26 +94,15 @@ jobs:
       # The Rust cache restores ~/.cargo/bin without cargo's install records, so a cached
       # solana-verify would otherwise fail the install; --force also rebuilds the pinned version.
       - name: Install solana-verify
+        if: steps.dry.outputs.new_release_published == 'true'
         run: cargo install solana-verify --version "$SOLANA_VERIFY_VERSION" --locked --force
 
       - name: Setup Anchor
+        if: steps.dry.outputs.new_release_published == 'true'
         uses: ./.github/actions/setup-anchor
         with:
           anchor-version: ${{ env.ANCHOR_VERSION }}
           solana-version: ${{ env.SOLANA_VERSION }}
-
-      - name: Setup Node
-        uses: actions/setup-node@v7
-        with:
-          node-version: 22
-
-      - name: Compute next version (dry run)
-        id: dry
-        uses: cycjimmy/semantic-release-action@v8
-        with:
-          dry_run: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       # The committed declare_id!s are placeholders. Each program's real ID is seeded by its
       # salt, its placeholder build and the seeds of the programs whose IDs it compiles in, so
@@ -133,6 +165,20 @@ jobs:
           done
           cp target/program-ids.json dist/program-ids.json
 
+      # Complete the freeze before publishing either tag or moving GitHub Latest.
+      - name: Freeze superseded maintenance line
+        if: steps.dry.outputs.new_release_published == 'true' && !inputs.dry_run
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.dry.outputs.new_release_version }}
+          BASELINE: ${{ steps.dry.outputs.last_release_version }}
+        run: |
+          line=$(node scripts/release-policy.mjs previous-line "$GITHUB_REF" "$VERSION" "$BASELINE")
+          if [ -z "$line" ]; then
+            exit 0
+          fi
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" --input - <<< "$line"
+
       # Verifiable builds rebuild a commit, so tag one carrying the real program IDs (public
       # keys only) on top of the release commit. main and the maintenance branch never see
       # it, and CI does not test it: the PDA goldens are pinned to the placeholder IDs. It is
@@ -141,17 +187,20 @@ jobs:
       # commit, which checks the guard, but pushes nothing.
       - name: Tag program IDs
         if: steps.dry.outputs.new_release_published == 'true'
+        shell: bash
         env:
           VERSION: ${{ steps.dry.outputs.new_release_version }}
+          BASELINE: ${{ steps.dry.outputs.last_release_version }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
+          node scripts/release-policy.mjs verify "$GITHUB_REF" "$VERSION" "$BASELINE"
           git add programs/*/src/lib.rs
           test "$(git diff --cached --name-only | wc -l)" -eq "$(wc -l < target/program-ids.txt)"
           commit=$(git -c user.name="github-actions[bot]" \
             -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
             commit-tree "$(git write-tree)" -p HEAD -m "chore: program IDs for v${VERSION}")
           tag="deploy/v${VERSION}"
-          existing=$(git ls-remote origin "refs/tags/${tag}" | cut -f1)
+          existing=$(git ls-remote --refs origin "refs/tags/${tag}" | awk -v ref="refs/tags/${tag}" '$2 == ref {print $1}')
           if [ -n "$existing" ]; then
             git fetch --no-tags origin "refs/tags/${tag}"
             test "$(git rev-parse "FETCH_HEAD^{tree}")" = "$(git rev-parse "${commit}^{tree}")"
@@ -161,11 +210,6 @@ jobs:
             git tag "$tag" "$commit"
             git push origin "refs/tags/${tag}"
           fi
-
-      - name: Summarize no release
-        if: steps.dry.outputs.new_release_published != 'true'
-        run: |
-          echo "## No release: no releasable commits since the last tag" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Summarize
         if: steps.dry.outputs.new_release_published == 'true'
@@ -192,15 +236,21 @@ jobs:
       - name: Release
         id: semantic
         if: steps.dry.outputs.new_release_published == 'true' && !inputs.dry_run
-        uses: cycjimmy/semantic-release-action@v8
+        uses: cycjimmy/semantic-release-action@ad51787758d9654d5a75150a89a6fa9b3ccef95e # v8.1.4
+        with:
+          semantic_version: ${{ env.SEMANTIC_RELEASE_VERSION }}
+          branches: ${{ steps.branch.outputs.branches }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PLANNED_VERSION: ${{ steps.dry.outputs.new_release_version }}
+          PLANNED_BASELINE: ${{ steps.dry.outputs.last_release_version }}
 
-      - name: Create maintenance branch
-        if: steps.semantic.outputs.new_release_published == 'true'
+      - name: Require publication
+        if: steps.dry.outputs.new_release_published == 'true' && !inputs.dry_run
+        env:
+          RELEASE_PUBLISHED: ${{ steps.semantic.outputs.new_release_published }}
         run: |
-          VERSION="${{ steps.semantic.outputs.new_release_version }}"
-          MAJOR=$(echo "$VERSION" | cut -d. -f1)
-          MINOR=$(echo "$VERSION" | cut -d. -f2)
-          BRANCH="releases/${MAJOR}.${MINOR}.x"
-          git push origin "refs/tags/v${VERSION}:refs/heads/${BRANCH}"
+          if [ "$RELEASE_PUBLISHED" != true ]; then
+            echo "::error::Publication did not produce the planned release"
+            exit 1
+          fi

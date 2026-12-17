@@ -12,6 +12,7 @@ use solana_sdk::pubkey::Pubkey;
 
 use crate::classify::{ProgramState, Status};
 use crate::config::{self, Configs};
+use crate::evm_release::EvmRelease;
 use crate::inputs::{EvmAddress, Inputs, LayerZeroPeer, RawInputs};
 use crate::layerzero_state::{Alt, Path};
 use crate::{cctp, layerzero, setup};
@@ -852,9 +853,17 @@ fn init_values(inputs: &Inputs) -> String {
         hyper_reserve_lamports,
         layerzero_reserve_lamports,
         compute_unit_price,
+        evm_release,
     } = inputs;
+    let evm_release = evm_release.as_ref().map_or_else(String::new, |release| {
+        format!(
+            "- EVM/Tron peers from eco/eco-routes v{} (release-manifest.json sha256 {})\n",
+            release.version, release.manifest_sha256
+        )
+    });
     let header = format!(
         "### Init values\n\n\
+         {evm_release}\
          - compute unit price (micro-lamports): {compute_unit_price}\n\
          - {HYPER_PROVER} senders: {}\n\
          - {HYPER_PROVER} reserve lamports: {hyper_reserve_lamports}\n\
@@ -940,6 +949,8 @@ struct CanonicalInputs {
     hyper_reserve_lamports: u64,
     layerzero_reserve_lamports: u64,
     compute_unit_price: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    evm_release: Option<EvmRelease>,
 }
 
 #[derive(Serialize)]
@@ -1005,6 +1016,7 @@ impl From<&Inputs> for CanonicalInputs {
             hyper_reserve_lamports: inputs.hyper_reserve_lamports,
             layerzero_reserve_lamports: inputs.layerzero_reserve_lamports,
             compute_unit_price: inputs.compute_unit_price,
+            evm_release: inputs.evm_release.clone(),
         }
     }
 }
@@ -1219,6 +1231,7 @@ mod tests {
             hyper_reserve_lamports: "1000000".into(),
             layerzero_reserve_lamports: "2000000".into(),
             compute_unit_price: "0".into(),
+            evm_release: None,
         }
     }
 
