@@ -1,7 +1,7 @@
 use anchor_lang::prelude::*;
 use eco_svm_std::prover;
 
-declare_id!("EcoZ3pDi8PJf9ohgg6HJdgPviSqQCnbgD14KCnE4rEZm");
+declare_id!("EcoeRgrR7dEKVowcTE4Y6GjoGgM5WvqSmyFTpavFYMZ6");
 
 pub mod constants;
 pub mod instructions;
