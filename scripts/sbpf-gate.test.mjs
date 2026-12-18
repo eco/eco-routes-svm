@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 // read's slot 100, null a missing account.
 // `fail` makes the named RPC method answer with an error. Each ELF is `e_flags`, or
 // `{ flags, machine }` (e_machine defaults to EM_BPF). `data` overrides every account's data.
-const sbpfGate = ({ core = "4.5.1", active = [null, null, true], fail, elfs = [3], data }) => {
+const sbpfGate = ({ core = "4.5.1", active = [null, null, true], fail, elfs = [3], data, slot = 100 }) => {
   const script = fileURLToPath(new URL("./sbpf-gate.sh", import.meta.url));
   const bin = mkdtempSync(join(tmpdir(), "sbpf-gate-"));
   const account = (state) =>
@@ -30,7 +30,7 @@ const sbpfGate = ({ core = "4.5.1", active = [null, null, true], fail, elfs = [3
         };
   const answers = {
     getVersion: { result: { "solana-core": core } },
-    getMultipleAccounts: { result: { context: { slot: 100 }, value: active.map(account) } },
+    getMultipleAccounts: { result: { context: slot === "missing" ? {} : { slot }, value: active.map(account) } },
   };
   if (fail) answers[fail] = { error: { code: -32000, message: "boom" } };
   writeFileSync(join(bin, "answers.json"), JSON.stringify(answers));
@@ -91,8 +91,11 @@ test("sbpf gate counts a feature active only from its activation slot, and refus
     assert.equal(sbpfGate({ active: [null, null, pending], elfs: [3] }).status, 0);
     assert.equal(sbpfGate({ active: [pending, null, null], elfs: [0] }).status, 1);
   }
-  // A pending re-enable never narrows the range: v0 stays refused while execution is disabled.
+  // A pending re-enable never widens the range: v0 stays refused while execution is disabled,
+  // including while the disable is itself pending and could land first.
   assert.equal(sbpfGate({ active: [true, false, null], elfs: [0] }).status, 1);
+  assert.equal(sbpfGate({ active: [false, false, null], elfs: [0] }).status, 1);
+  assert.equal(sbpfGate({ active: [false, true, null], elfs: [0] }).status, 0);
   // Absent everywhere: nothing restricts v0.
   assert.match(sbpfGate({ active: [null, null, null], elfs: [0] }).out, /slot 100 deploys sBPF v0\.\.v3/);
 });
@@ -104,6 +107,9 @@ test("sbpf gate fails closed on an unmirrored cluster version or a failed lookup
   assert.equal(sbpfGate({ fail: "getVersion" }).status, 1);
   assert.equal(sbpfGate({ fail: "getMultipleAccounts" }).status, 1);
   assert.equal(sbpfGate({ active: [false, true] }).status, 1);
+  for (const slot of ["missing", -1, 1.5, "100", 9007199254740992]) {
+    assert.match(sbpfGate({ slot }).out, /malformed value/, `slot ${slot}`);
+  }
   const short = [Buffer.from([1]).toString("base64"), "base64"];
   assert.match(sbpfGate({ data: short }).out, /1 bytes, a Feature needs 9/);
   assert.equal(sbpfGate({ data: [Buffer.alloc(9, 2).toString("base64"), "base64"] }).status, 1);

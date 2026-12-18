@@ -45,7 +45,7 @@ esac
 
 accounts=$(rpc getMultipleAccounts \
   "[[\"$DISABLE_V0_EXECUTION\",\"$REENABLE_V0_EXECUTION\",\"$DISABLE_V0_V1_V2_DEPLOYMENT\"],{\"encoding\":\"base64\",\"commitment\":\"finalized\"}]")
-jq -e '(.context.slot | type == "number") and (.value | type == "array" and length == 3)' >/dev/null <<<"$accounts" ||
+jq -e '(.context.slot | type == "number" and . >= 0 and . == floor and . <= 9007199254740991) and (.value | type == "array" and length == 3)' >/dev/null <<<"$accounts" ||
   fail "getMultipleAccounts returned a malformed value"
 
 slot=$(jq -r .context.slot <<<"$accounts")
@@ -82,11 +82,13 @@ disable_execution=$(state 0)
 reenable_execution=$(state 1)
 disable_deployment=$(state 2)
 
-# The deployable minimum when the features in $1 (active, or active and pending) are on.
+# The deployable minimum when the restricting features in $1 (active, or active and pending)
+# are on. A re-enable counts only once active: pending, it could land after the disable, so it
+# never widens the range.
 minimum() {
   local on=" $1 "
   if [[ "$on" == *" $disable_deployment "* ]]; then echo 3; return; fi
-  if [[ "$on" == *" $disable_execution "* && "$on" != *" $reenable_execution "* ]]; then echo 3; return; fi
+  if [[ "$on" == *" $disable_execution "* && "$reenable_execution" != active ]]; then echo 3; return; fi
   echo 0
 }
 
