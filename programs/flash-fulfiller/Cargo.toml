@@ -5,11 +5,12 @@ description = "Flash-fulfillment orchestrator: withdraw reward + fulfill intent 
 edition = "2021"
 
 # Pins the platform-tools for a plain `cargo build-sbf`, which is what `solana-verify build`
-# (and the remote verify-from-repo) runs: that path cannot pass `--tools-version`, and without
-# this it would compile with the Solana CLI's default instead of the v1.52 that anchor-cli 1.1.2
-# hard-codes and CI asserts (SBF_TOOLS_VERSION). Keep the two in step.
+# (and the remote verify-from-repo) runs: that path cannot pass `--tools-version`. Since
+# SIMD-0500 the loader deploys only sBPF v3; the release build and verify pass `--arch v3`, and
+# v1.53 is the first platform-tools with the sbpfv3 target. CI's `anchor build` still compiles
+# it with anchor-cli's hard-coded v1.52 (SBF_TOOLS_VERSION) for the tests only.
 [package.metadata.solana]
-tools-version = "v1.52"
+tools-version = "v1.53"
 
 [lib]
 crate-type = ["cdylib", "lib"]

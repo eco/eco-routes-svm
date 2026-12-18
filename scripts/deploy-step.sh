@@ -24,6 +24,20 @@ redact() {
   done | sed -u -E "s#(https?|wss?)://[^[:space:]()\\\\\"'<>]*#<redacted-url>#g"
 }
 
+# Since SIMD-0500 the loader deploys only sBPF v3: an ELF whose e_flags (offset 48, u32 LE) is
+# not 3 would fail on chain after paying for its buffer, so refuse it before any write.
+# The loader's strict parser for sBPF v3 also requires e_machine EM_BPF (solana-sbpf 0.27.0
+# src/elf.rs:517), the same rule scripts/sbpf-gate.sh applies at release.
+require_sbpf_v3() {
+  local flags machine
+  flags=$(od -An -tu4 -j48 -N4 "$1" 2>/dev/null | tr -d ' ' || true)
+  machine=$(od -An -tu2 -j18 -N2 "$1" 2>/dev/null | tr -d ' ' || true)
+  [ "$(head -c4 "$1" | od -An -c | tr -d ' ')" = '177ELF' ] && [ "$flags" = 3 ] && [ "$machine" = 247 ] || {
+    echo "$1: not an sBPF v3 EM_BPF ELF (e_flags ${flags:-unreadable}, e_machine ${machine:-unreadable})" >&2
+    return 1
+  }
+}
+
 program_address() {
   jq -er --arg program "$1" '.[$program].address' "${ASSETS}/program-ids.json"
 }
@@ -43,6 +57,7 @@ check() {
     grep -qF "declare_id!(\"${address}\")" "$lib" || { echo "${lib}: declare_id! is not ${address}" >&2; return 1; }
     test "$(jq -r .address "$idl")" = "$address" || { echo "${idl}: address is not ${address}" >&2; return 1; }
     test -f "${ASSETS}/${program}.${CLUSTER}.so" || { echo "missing ${program}.${CLUSTER}.so" >&2; return 1; }
+    require_sbpf_v3 "${ASSETS}/${program}.${CLUSTER}.so"
     echo "ok ${program} ${address}"
   done
 }
@@ -122,6 +137,7 @@ deploy() {
       printf '%s %s\n' "$program" "$buffer_address" >> "$(dirname "$PLAN")/buffers.txt"
       buffer_flags=(--buffer "$buffer")
     fi
+    require_sbpf_v3 "${ASSETS}/${program}.${CLUSTER}.so"
     echo "deploying ${program} $(program_address "$program")"
     deploy_program -u "$RPC_URL" -k "$KEYPAIR" --upgrade-authority "$KEYPAIR" \
       --program-id "${KEYS_DIR:-target/keys}/${program}-keypair.json" \
@@ -213,9 +229,10 @@ verify() {
     local address output
     address=$(program_address "$program")
     echo "verifying ${program} ${address} at ${commit}"
-    # On a hash mismatch solana-verify uploads no record but still exits 0.
+    # On a hash mismatch solana-verify uploads no record but still exits 0. Since SIMD-0500 the
+    # loader deploys only sBPF v3, so every program this run deployed was built with --arch v3.
     output=$(solana-verify verify-from-repo -u "$RPC_URL" --program-id "$address" "$REPOSITORY_URL" \
-      --commit-hash "$commit" --library-name "$program" --base-image "$VERIFY_IMAGE" \
+      --commit-hash "$commit" --library-name "$program" --base-image "$VERIFY_IMAGE" --arch v3 \
       -k "$KEYPAIR" -y ${features[@]+"${features[@]}"} </dev/null)
     printf '%s\n' "$output"
     grep -qF 'Program hash matches' <<<"$output" || {

@@ -31,6 +31,12 @@ instead. (0.31.1 passed no `--tools-version` and got v1.43 / 1.79.0-dev from the
 the 0.31.1 → 1.1.2 upgrade moved the on-chain compiler from 1.79.0-dev to 1.89.0-dev.) CI asserts
 the SBF rustc after every build (`scripts/assert-sbf-rustc.sh`) so this cannot change silently.
 
+**Released bytecode is sBPF v3.** Since SIMD-0500 the loader deploys only sBPF v3. The release
+build (`scripts/verifiable-build.sh`), `reproduce.yml` and `deploy-step.sh verify` all pass
+`--arch v3`; every released program pins `tools-version = "v1.53"` (the first platform-tools with
+the sbpfv3 target). `verifiable-build.sh` fails on any other ELF `e_flags`, and `deploy-step.sh`
+`check`/`deploy` refuse a non-v3 `.so` before any write. `anchor build` (tests only) still uses v1.52.
+
 ## Build / test / lint
 
 ```bash

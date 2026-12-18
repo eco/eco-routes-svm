@@ -202,6 +202,10 @@ test("every program crate is released or explicitly localnet-only, and the fixtu
   assert.deepEqual(PROGRAMS.toSorted(), releasedPrograms());
 });
 
+// Every released program is built for sBPF v3 (SIMD-0500), which only platform-tools v1.53 and
+// later can target, so they all share that one compiler pin.
+const SBPF_V3_TOOLS = "v1.53";
+
 test("released programs are registered on both clusters, define the mainnet feature and share one compiler pin", () => {
   const released = releasedPrograms();
   const anchor = readFileSync(join(REPOSITORY, "Anchor.toml"), "utf8");
@@ -227,9 +231,9 @@ test("released programs are registered on both clusters, define the mainnet feat
     const match = manifest.match(/^tools-version = "([^"]+)"$/m);
     assert.ok(match, `${program} pins its platform-tools`);
 
-    return match[1];
+    return [program, match[1]];
   });
-  assert.deepEqual([...new Set(toolsVersions)], [toolsVersions[0]]);
+  toolsVersions.forEach(([program, version]) => assert.equal(version, SBPF_V3_TOOLS, program));
 });
 
 test("seeds are pinned", () => {

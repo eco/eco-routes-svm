@@ -128,6 +128,35 @@ jobs:
           solana-version: ${{ env.SOLANA_VERSION }}
           github-token: ${{ github.token }}
 
+      # From the dispatch ref, not the tag: an older tag's scripts predate the sBPF checks, so a
+      # retried old release would skip them. Runs before planning or any write.
+      - name: Checkout the dispatch ref's sBPF gate
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: dispatch
+          sparse-checkout: scripts/sbpf-gate.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Gate sBPF version on the cluster
+        env:
+          RPC_URL: https://solana-${{ inputs.cluster }}.g.alchemy.com/v2/${{ secrets.ALCHEMY_API_KEY }}
+        run: |
+          if [ "$PROGRAMS" = all ]; then
+            programs=$(jq -er 'keys[]' "$ASSETS/program-ids.json")
+          else
+            programs=${PROGRAMS//,/ }
+          fi
+          files=()
+          for program in $programs; do
+            file="$ASSETS/${program}.${CLUSTER}.so"
+            # Whatever the cluster's feature state, this repo deploys only sBPF v3 EM_BPF ELFs.
+            [ "$(od -An -tx1 -N4 "$file" | tr -d ' \n'):$(od -An -tu2 -j18 -N2 "$file" | tr -d ' \n'):$(od -An -tu4 -j48 -N4 "$file" | tr -d ' \n')" = 7f454c46:247:3 ] \
+              || { echo "$file: not an sBPF v3 EM_BPF ELF" >&2; exit 1; }
+            files+=("$file")
+          done
+          dispatch/scripts/sbpf-gate.sh "$RPC_URL" "${files[@]}"
+
       # Published only: a draft of eco/eco-routes is invisible to this token. The plan checks the
       # files against the release's checksums and requires its SVM pin to be this release.
       - name: Download EVM release
@@ -180,6 +209,35 @@ jobs:
           solana-version: ${{ env.SOLANA_VERSION }}
           deployer-keypair: ${{ secrets.DEPLOYER_KEYPAIR }}
           github-token: ${{ github.token }}
+
+      # From the dispatch ref, not the tag: an older tag's scripts predate the sBPF checks, so a
+      # retried old release would skip them. Runs before planning or any write.
+      - name: Checkout the dispatch ref's sBPF gate
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: dispatch
+          sparse-checkout: scripts/sbpf-gate.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Gate sBPF version on the cluster
+        env:
+          RPC_URL: https://solana-${{ inputs.cluster }}.g.alchemy.com/v2/${{ secrets.ALCHEMY_API_KEY }}
+        run: |
+          if [ "$PROGRAMS" = all ]; then
+            programs=$(jq -er 'keys[]' "$ASSETS/program-ids.json")
+          else
+            programs=${PROGRAMS//,/ }
+          fi
+          files=()
+          for program in $programs; do
+            file="$ASSETS/${program}.${CLUSTER}.so"
+            # Whatever the cluster's feature state, this repo deploys only sBPF v3 EM_BPF ELFs.
+            [ "$(od -An -tx1 -N4 "$file" | tr -d ' \n'):$(od -An -tu2 -j18 -N2 "$file" | tr -d ' \n'):$(od -An -tu4 -j48 -N4 "$file" | tr -d ' \n')" = 7f454c46:247:3 ] \
+              || { echo "$file: not an sBPF v3 EM_BPF ELF" >&2; exit 1; }
+            files+=("$file")
+          done
+          dispatch/scripts/sbpf-gate.sh "$RPC_URL" "${files[@]}"
 
       # The Rust cache restores ~/.cargo/bin without cargo's install records, so a cached
       # solana-verify would otherwise fail the install; --force also rebuilds the pinned version.

@@ -21,6 +21,16 @@ for (const name of ["VERIFY_IMAGE", "SOLANA_VERIFY_VERSION"]) {
 }
 
 const DEPLOY_WORKFLOWS = { "deploy.yml": 6, "finalize.yml": 2, "close.yml": 2 };
+// A minimal ELF header whose e_flags (offset 48) carry the sBPF version; e_machine
+// (offset 18) defaults to EM_BPF.
+const sbpfElf = (version, machine = 247) => {
+  const elf = Buffer.alloc(64);
+  elf.write("\x7fELF", 0, "latin1");
+  elf.writeUInt16LE(machine, 18);
+  elf.writeUInt32LE(version, 48);
+
+  return elf;
+};
 const workflow = (name) => readFileSync(new URL(`../.github/workflows/${name}`, import.meta.url), "utf8");
 
 for (const [name, minimumTees] of Object.entries(DEPLOY_WORKFLOWS)) {
@@ -181,6 +191,7 @@ fi
 `, { mode: 0o755 });
   writeFileSync(join(bin, "deployer"), `#!/usr/bin/env bash\necho portal\n`, { mode: 0o755 });
   writeFileSync(join(bin, "program-ids.json"), '{"portal":{"address":"PortalAddress"}}');
+  writeFileSync(join(bin, "portal.devnet.so"), sbpfElf(3));
   writeFileSync(join(bin, "plan.json"), JSON.stringify({
     inputs: { compute_unit_price: price },
     selected: ["portal"],
@@ -257,7 +268,7 @@ test("release check requires assets only for selected programs and preserves the
   mkdirSync(join(directory, "programs", "intent-chainer", "src"), { recursive: true });
   writeFileSync(join(directory, "programs", "intent-chainer", "src", "lib.rs"), 'declare_id!("Chainer");');
   writeFileSync(join(directory, "intent_chainer.devnet.json"), '{"address":"Chainer"}');
-  writeFileSync(join(directory, "intent_chainer.devnet.so"), "binary");
+  writeFileSync(join(directory, "intent_chainer.devnet.so"), sbpfElf(3));
   const manifest = '{"intent_chainer":{"address":"Chainer"},"portal":{"address":"OldPortal"}}';
   writeFileSync(join(directory, "program-ids.json"), manifest);
   const result = spawnSync("bash", [script, "check"], {
@@ -269,6 +280,112 @@ test("release check requires assets only for selected programs and preserves the
   assert.equal(result.stdout, "ok intent_chainer Chainer\n");
   assert.equal(readFileSync(join(directory, "program-ids.json"), "utf8"), manifest);
   rmSync(directory, { recursive: true });
+});
+
+test("check and deploy refuse a program that is not sBPF v3 before any write", () => {
+  const script = fileURLToPath(new URL("./deploy-step.sh", import.meta.url));
+  for (const binary of [sbpfElf(0), sbpfElf(2), sbpfElf(3, 263), Buffer.from("not an elf")]) {
+    const directory = mkdtempSync(join(tmpdir(), "sbpf-v3-"));
+    const calls = join(directory, "calls");
+    mkdirSync(join(directory, "programs", "portal", "src"), { recursive: true });
+    writeFileSync(join(directory, "programs", "portal", "src", "lib.rs"), 'declare_id!("Portal");');
+    writeFileSync(join(directory, "portal.mainnet.json"), '{"address":"Portal"}');
+    writeFileSync(join(directory, "portal.mainnet.so"), binary);
+    writeFileSync(join(directory, "program-ids.json"), '{"portal":{"address":"Portal"}}');
+    writeFileSync(join(directory, "plan.json"), '{"inputs":{"compute_unit_price":0},"selected":["portal"]}');
+    writeFileSync(join(directory, "deployer"), "#!/usr/bin/env bash\necho portal\n", { mode: 0o755 });
+    writeFileSync(join(directory, "solana"), `#!/usr/bin/env bash\necho "solana $*" >> "${calls}"\n`, { mode: 0o755 });
+    const env = {
+      ...process.env,
+      PATH: `${directory}:${process.env.PATH}`,
+      ASSETS: directory,
+      CLUSTER: "mainnet",
+      PLAN: join(directory, "plan.json"),
+      KEYPAIR: "deployer.json",
+      RPC_URL: "http://rpc",
+    };
+
+    const checked = spawnSync("bash", [script, "check"], { cwd: directory, encoding: "utf8", env });
+    const deployed = spawnSync("bash", [script, "deploy"], { cwd: directory, encoding: "utf8", env });
+
+    assert.notEqual(checked.status, 0);
+    assert.match(checked.stderr, /portal\.mainnet\.so: not an sBPF v3 EM_BPF ELF/);
+    assert.notEqual(deployed.status, 0);
+    assert.match(deployed.stderr, /portal\.mainnet\.so: not an sBPF v3 EM_BPF ELF/);
+    assert.doesNotMatch(readFileSync(calls, "utf8"), /program deploy/);
+    rmSync(directory, { recursive: true });
+  }
+});
+
+// Runs scripts/verifiable-build.sh with a stub `solana-verify` that writes ELFs of `version`
+// and `machine`.
+const verifiableBuild = (version, machine) => {
+  const script = fileURLToPath(new URL("./verifiable-build.sh", import.meta.url));
+  const directory = mkdtempSync(join(tmpdir(), "verifiable-build-"));
+  const calls = join(directory, "calls");
+  const elf = join(directory, "elf");
+  writeFileSync(elf, sbpfElf(version, machine));
+  writeFileSync(join(directory, "solana-verify"), `#!/usr/bin/env bash
+echo "solana-verify $*" >> "${calls}"
+while [ "$1" != --library-name ]; do shift; done
+mkdir -p target/deploy && cp "${elf}" "target/deploy/$2.so"
+`, { mode: 0o755 });
+  const result = spawnSync("bash", [script, "out", "portal", "hyper_prover"], {
+    cwd: directory,
+    encoding: "utf8",
+    env: { ...process.env, PATH: `${directory}:${process.env.PATH}`, VERIFY_IMAGE: "image" },
+  });
+  const invoked = readFileSync(calls, "utf8").trim().split("\n");
+  rmSync(directory, { recursive: true });
+
+  return { ...result, invoked };
+};
+
+test("the release build compiles every program for sBPF v3 and refuses any other output", () => {
+  const built = verifiableBuild(3);
+  const v0 = verifiableBuild(0);
+
+  assert.equal(built.status, 0, built.stderr);
+  assert.equal(built.invoked.length, 4);
+  built.invoked.forEach((call) => assert.match(call, /^solana-verify build .* --arch v3( |$)/));
+  assert.notEqual(v0.status, 0);
+  assert.match(v0.stderr, /portal \(mainnet\): built sBPF e_flags 0, want 3/);
+  const sbpfMachine = verifiableBuild(3, 263);
+  assert.notEqual(sbpfMachine.status, 0);
+  assert.match(sbpfMachine.stderr, /portal \(mainnet\): built e_machine 263, want 247/);
+});
+
+// Runs reproduce.yml's SBPF_ARCH line in a checkout whose verifiable-build.sh is `script`;
+// returns the arch it records.
+const reproduceArch = (script) => {
+  const line = workflow("reproduce.yml").match(/^ *(echo "SBPF_ARCH=.*)$/m)[1];
+  const directory = mkdtempSync(join(tmpdir(), "reproduce-arch-"));
+  mkdirSync(join(directory, "scripts"));
+  writeFileSync(join(directory, "scripts", "verifiable-build.sh"), script);
+  const env = join(directory, "env");
+  const { status, stderr } = spawnSync("bash", ["-c", line], {
+    cwd: directory,
+    encoding: "utf8",
+    env: { ...process.env, GITHUB_ENV: env },
+  });
+  assert.equal(status, 0, stderr);
+  const recorded = readFileSync(env, "utf8");
+  rmSync(directory, { recursive: true });
+
+  return recorded;
+};
+
+test("reproduce rebuilds each tag with the sBPF arch its own release used", () => {
+  // v3.5.0's release built with the image default (sBPF v0), so its hashes reproduce only without --arch.
+  const v350 = `# Builds released programs for both clusters with \`solana-verify build\` in the pinned image,
+    solana-verify build --base-image "$VERIFY_IMAGE" --library-name "$program" \${features[@]+"\${features[@]}"}
+`;
+  assert.equal(reproduceArch(v350), "SBPF_ARCH=\n");
+  assert.equal(reproduceArch(readFileSync(new URL("./verifiable-build.sh", import.meta.url), "utf8")), "SBPF_ARCH=v3\n");
+
+  const builds = workflow("reproduce.yml").match(/^ *solana-verify build [^\n]*/gm);
+  assert.ok(builds?.length);
+  builds.forEach((line) => assert.match(line, / \$\{SBPF_ARCH:\+--arch "\$SBPF_ARCH"\} /));
 });
 
 test("selected deploys use fresh explicit buffers and clean only those buffers after a failed upload", () => {
@@ -289,6 +406,7 @@ if [ "$2" = deploy ]; then
 fi`);
   writeFileSync(join(directory, "program-ids.json"), '{"intent_chainer":{"address":"Chainer"},"portal":{"address":"OldPortal"}}');
   writeFileSync(join(directory, "deployment-policy.json"), '{"nondeployable_programs":["portal"]}');
+  writeFileSync(join(directory, "intent_chainer.mainnet.so"), sbpfElf(3));
   writeFileSync(join(directory, "plan.json"), '{"inputs":{"compute_unit_price":0},"selected":["intent_chainer"],"release":{"programs":{"intent_chainer":{},"portal":{}}}}');
   const env = {
     ...process.env,
@@ -582,6 +700,7 @@ esac`);
       if (accepted) assert.ok(output.includes(`Verification request sent with request id: ${job}`));
       const invoked = readFileSync(calls, "utf8");
       assert.equal(invoked.match(/^verify-from-repo /gm)?.length, 1);
+      assert.match(invoked, /^verify-from-repo .* --arch v3 /m, "deployed programs are sBPF v3 since SIMD-0500");
       assert.equal(invoked.match(/^remote submit-job /gm)?.length, 1);
       assert.equal(invoked.includes(`remote get-job --job-id ${job}`), polled);
       if (state === "InProgress") assert.equal(invoked.match(/^remote get-job /gm)?.length, 4);
@@ -599,4 +718,58 @@ test("finalize.yml and close.yml differ only in their operation", () => {
       .replaceAll(title, "<Operation>");
 
   assert.equal(steps("close.yml", "close", "Close"), steps("finalize.yml", "finalize", "Finalize"));
+});
+
+test("release gates every cluster's programs before any tag or publication", () => {
+  const release = workflow("release.yml");
+  const gate = release.indexOf("scripts/sbpf-gate.sh");
+  assert.ok(gate > release.indexOf("scripts/verifiable-build.sh target/release-build"));
+  assert.ok(gate < release.indexOf("- name: Freeze superseded maintenance line"));
+  assert.ok(gate < release.indexOf("- name: Release\n"));
+});
+
+test("deploy gates the selected programs with the dispatch ref's sBPF gate before planning or writing", () => {
+  const deploy = workflow("deploy.yml");
+  const jobs = deploy.split(/^  (?=plan:|deploy:)/m).filter((job) => /^(plan|deploy):/.test(job));
+  assert.equal(jobs.length, 2);
+  for (const job of jobs) {
+    const checkout = job.indexOf("- name: Checkout the dispatch ref's sBPF gate");
+    const gate = job.indexOf("dispatch/scripts/sbpf-gate.sh");
+    assert.ok(checkout > job.indexOf("- name: Setup deployer"), job.slice(0, 20));
+    assert.match(job.slice(checkout, gate), /ref: \$\{\{ github\.sha \}\}\n\s+path: dispatch/);
+    assert.ok(gate < job.indexOf("deployer plan") || job.indexOf("deployer plan") < 0);
+    assert.ok(gate < job.indexOf("- name: Plan"));
+  }
+
+  // The step's own selection logic: every release program for all, else the listed ones.
+  const run = deploy.match(/- name: Gate sBPF version on the cluster\n[\s\S]*?run: \|\n([\s\S]*?)\n\n/)[1].replace(/^ {10}/gm, "");
+  const directory = mkdtempSync(join(tmpdir(), "deploy-gate-"));
+  mkdirSync(join(directory, "dispatch", "scripts"), { recursive: true });
+  writeFileSync(join(directory, "dispatch", "scripts", "sbpf-gate.sh"), '#!/usr/bin/env bash\necho "$*"\n', { mode: 0o755 });
+  mkdirSync(join(directory, "release"));
+  writeFileSync(join(directory, "release", "program-ids.json"), '{"portal":{},"hyper_prover":{}}');
+  for (const program of ["portal", "hyper_prover", "intent_chainer"]) {
+    writeFileSync(join(directory, "release", `${program}.mainnet.so`), sbpfElf(3));
+  }
+  const gated = (PROGRAMS) =>
+    spawnSync("bash", ["-euo", "pipefail", "-c", run], {
+      cwd: directory,
+      encoding: "utf8",
+      env: { ...process.env, PROGRAMS, ASSETS: "release", CLUSTER: "mainnet", RPC_URL: "http://rpc" },
+    });
+  assert.equal(gated("all").stdout.trim(), "http://rpc release/hyper_prover.mainnet.so release/portal.mainnet.so");
+  assert.equal(
+    gated("portal,intent_chainer").stdout.trim(),
+    "http://rpc release/portal.mainnet.so release/intent_chainer.mainnet.so",
+  );
+  // An old tag's v0 asset, or a v3 one with the wrong e_machine, never reaches the live gate,
+  // even where the cluster's features would still admit it.
+  for (const binary of [sbpfElf(0), sbpfElf(3, 263), Buffer.from("not an elf")]) {
+    writeFileSync(join(directory, "release", "portal.mainnet.so"), binary);
+    const refused = gated("portal");
+    assert.notEqual(refused.status, 0);
+    assert.equal(refused.stdout, "");
+    assert.match(refused.stderr, /release\/portal\.mainnet\.so: not an sBPF v3 EM_BPF ELF/);
+  }
+  rmSync(directory, { recursive: true });
 });
