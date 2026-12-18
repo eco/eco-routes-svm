@@ -48,12 +48,16 @@ accounts=$(rpc getMultipleAccounts \
 jq -e '(.context.slot | type == "number") and (.value | type == "array" and length == 3)' >/dev/null <<<"$accounts" ||
   fail "getMultipleAccounts returned a malformed value"
 
-# A feature is active when its account is owned by the feature program and its data, the
-# bincode `Feature { activated_at: Option<u64> }` of at least 9 bytes, holds Some.
-active() {
-  local account owner bytes
+slot=$(jq -r .context.slot <<<"$accounts")
+
+# Mirrors Bank::compute_active_feature_set (Agave v4.5.1 runtime/src/bank.rs:6535): a feature is
+# active once its account, owned by the feature program, holds the bincode
+# `Feature { activated_at: Option<u64> }` (at least 9 bytes) with Some(slot) at or before the
+# read's slot. Some(later slot) or None is pending; a missing account is absent.
+state() {
+  local account owner bytes activated_at i
   account=$(jq -c ".value[$1]" <<<"$accounts")
-  [ "$account" = null ] && { echo 0; return; }
+  [ "$account" = null ] && { echo absent; return; }
   owner=$(jq -r '.owner // empty' <<<"$account")
   [ "$owner" = "$FEATURE_PROGRAM" ] || fail "feature account $1 has owner '$owner'"
   jq -e '.data | type == "array" and length == 2 and .[1] == "base64" and (.[0] | type == "string")' \
@@ -63,21 +67,35 @@ active() {
   read -r -a bytes <<<"$bytes"
   [ "${#bytes[@]}" -ge 9 ] || fail "feature account $1 data is ${#bytes[@]} bytes, a Feature needs 9"
   case "${bytes[0]}" in
-    1) echo 1 ;;
-    0) echo 0 ;;
+    0) echo pending ;;
+    1)
+      [ "${bytes[8]}" -lt 128 ] || fail "feature account $1 activation slot overflows"
+      activated_at=0
+      for i in 8 7 6 5 4 3 2 1; do activated_at=$((activated_at * 256 + bytes[i])); done
+      if [ "$activated_at" -le "$slot" ]; then echo active; else echo pending; fi
+      ;;
     *) fail "feature account $1 has Option tag ${bytes[0]}" ;;
   esac
 }
 
-disable_execution=$(active 0)
-reenable_execution=$(active 1)
-disable_deployment=$(active 2)
+disable_execution=$(state 0)
+reenable_execution=$(state 1)
+disable_deployment=$(state 2)
 
-min=0
-if [ "$disable_execution" = 1 ] && [ "$reenable_execution" = 0 ]; then min=3; fi
-if [ "$disable_deployment" = 1 ]; then min=3; fi
+# The deployable minimum when the features in $1 (active, or active and pending) are on.
+minimum() {
+  local on=" $1 "
+  if [[ "$on" == *" $disable_deployment "* ]]; then echo 3; return; fi
+  if [[ "$on" == *" $disable_execution "* && "$on" != *" $reenable_execution "* ]]; then echo 3; return; fi
+  echo 0
+}
+
+# A release must stay deployable once every pending feature activates, too.
+min=$(minimum active)
+pending_min=$(minimum "active pending")
+[ "$pending_min" -gt "$min" ] && min=$pending_min
 max=3
-echo "sbpf-gate: solana-core $version deploys sBPF v$min..v$max"
+echo "sbpf-gate: solana-core $version at slot $slot deploys sBPF v$min..v$max, counting pending features"
 
 for so in "$@"; do
   [ -f "$so" ] || fail "$so: missing"

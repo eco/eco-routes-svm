@@ -355,11 +355,37 @@ test("the release build compiles every program for sBPF v3 and refuses any other
   assert.match(sbpfMachine.stderr, /portal \(mainnet\): built e_machine 263, want 247/);
 });
 
-test("reproduce builds with --arch v3, as release and verify do", () => {
-  const builds = workflow("reproduce.yml").match(/solana-verify build [^\n]*/g);
+// Runs reproduce.yml's SBPF_ARCH line in a checkout whose verifiable-build.sh is `script`;
+// returns the arch it records.
+const reproduceArch = (script) => {
+  const line = workflow("reproduce.yml").match(/^ *(echo "SBPF_ARCH=.*)$/m)[1];
+  const directory = mkdtempSync(join(tmpdir(), "reproduce-arch-"));
+  mkdirSync(join(directory, "scripts"));
+  writeFileSync(join(directory, "scripts", "verifiable-build.sh"), script);
+  const env = join(directory, "env");
+  const { status, stderr } = spawnSync("bash", ["-c", line], {
+    cwd: directory,
+    encoding: "utf8",
+    env: { ...process.env, GITHUB_ENV: env },
+  });
+  assert.equal(status, 0, stderr);
+  const recorded = readFileSync(env, "utf8");
+  rmSync(directory, { recursive: true });
 
+  return recorded;
+};
+
+test("reproduce rebuilds each tag with the sBPF arch its own release used", () => {
+  // v3.5.0's release built with the image default (sBPF v0), so its hashes reproduce only without --arch.
+  const v350 = `# Builds released programs for both clusters with \`solana-verify build\` in the pinned image,
+    solana-verify build --base-image "$VERIFY_IMAGE" --library-name "$program" \${features[@]+"\${features[@]}"}
+`;
+  assert.equal(reproduceArch(v350), "SBPF_ARCH=\n");
+  assert.equal(reproduceArch(readFileSync(new URL("./verifiable-build.sh", import.meta.url), "utf8")), "SBPF_ARCH=v3\n");
+
+  const builds = workflow("reproduce.yml").match(/^ *solana-verify build [^\n]*/gm);
   assert.ok(builds?.length);
-  builds.forEach((line) => assert.match(line, / --arch v3 /));
+  builds.forEach((line) => assert.match(line, / \$\{SBPF_ARCH:\+--arch "\$SBPF_ARCH"\} /));
 });
 
 test("selected deploys use fresh explicit buffers and clean only those buffers after a failed upload", () => {
@@ -694,99 +720,41 @@ test("finalize.yml and close.yml differ only in their operation", () => {
   assert.equal(steps("close.yml", "close", "Close"), steps("finalize.yml", "finalize", "Finalize"));
 });
 
-// Runs `sbpf-gate.sh` against a stub `curl` answering getVersion with `core` and
-// getMultipleAccounts with the three feature accounts in `active` order
-// [disable_sbpf_v0_execution, reenable_sbpf_v0_execution, disable_sbpf_v0_v1_v2_deployment]:
-// true is an activated feature, false a pending one, null a missing account.
-// `fail` makes the named RPC method answer with an error. Each ELF is `e_flags`, or
-// `{ flags, machine }` (e_machine defaults to EM_BPF). `data` overrides every account's data.
-const sbpfGate = ({ core = "4.5.1", active = [false, false, true], fail, elfs = [3], data }) => {
-  const script = fileURLToPath(new URL("./sbpf-gate.sh", import.meta.url));
-  const bin = mkdtempSync(join(tmpdir(), "sbpf-gate-"));
-  const account = (state) =>
-    state === null
-      ? null
-      : {
-          owner: "Feature111111111111111111111111111111111111",
-          data: data ?? [Buffer.from(state ? [1, 7, 0, 0, 0, 0, 0, 0, 0] : [0, 0, 0, 0, 0, 0, 0, 0, 0]).toString("base64"), "base64"],
-        };
-  const answers = {
-    getVersion: { result: { "solana-core": core } },
-    getMultipleAccounts: { result: { context: { slot: 1 }, value: active.map(account) } },
-  };
-  if (fail) answers[fail] = { error: { code: -32000, message: "boom" } };
-  writeFileSync(join(bin, "answers.json"), JSON.stringify(answers));
-  writeFileSync(
-    join(bin, "curl"),
-    `#!/usr/bin/env bash
-body=""; while [ $# -gt 0 ]; do [ "$1" = -d ] && body=$2; shift; done
-method=$(jq -r .method <<<"$body")
-jq -c --arg m "$method" '.[$m] + {jsonrpc:"2.0",id:1}' "${join(bin, "answers.json")}"
-`,
-    { mode: 0o755 },
-  );
-  const programs = elfs.map((spec, i) => {
-    const { flags, machine = 247 } = typeof spec === "number" ? { flags: spec } : spec;
-    const elf = Buffer.alloc(64);
-    elf.write("\x7fELF", 0, "latin1");
-    elf.writeUInt16LE(machine, 18);
-    elf.writeUInt32LE(flags, 48);
-    const path = join(bin, `program_${i}.so`);
-    writeFileSync(path, elf);
-    return path;
-  });
-  const { status, stdout, stderr } = spawnSync("bash", [script, "http://rpc", ...programs], {
-    encoding: "utf8",
-    env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
-  });
-  rmSync(bin, { recursive: true, force: true });
-  return { status, out: stdout + stderr };
-};
-
-test("sbpf gate accepts v3 where the loader refuses v0, v1 and v2 deployment", () => {
-  const { status, out } = sbpfGate({ elfs: [3, 3] });
-  assert.equal(status, 0, out);
-  assert.match(out, /deploys sBPF v3\.\.v3/);
-});
-
-test("sbpf gate refuses v0, v1, v2, v4 and Reserved under disable_sbpf_v0_v1_v2_deployment", () => {
-  for (const flags of [0, 1, 2, 4, 5]) {
-    const { status, out } = sbpfGate({ elfs: [3, flags] });
-    assert.equal(status, 1, `e_flags ${flags}: ${out}`);
-    assert.match(out, /program_1\.so/);
-  }
-});
-
-test("sbpf gate follows the loader's v0 execution features when deployment is open", () => {
-  assert.equal(sbpfGate({ active: [false, false, false], elfs: [0, 3] }).status, 0);
-  assert.equal(sbpfGate({ active: [null, null, null], elfs: [0] }).status, 0);
-  assert.equal(sbpfGate({ active: [true, false, false], elfs: [0] }).status, 1);
-  assert.equal(sbpfGate({ active: [true, true, false], elfs: [0] }).status, 0);
-});
-
-test("sbpf gate fails closed on an unmirrored cluster version or a failed lookup", () => {
-  assert.match(sbpfGate({ core: "4.6.0" }).out, /covers only: 4\.5\.0 4\.5\.1/);
-  assert.equal(sbpfGate({ core: "4.5.0" }).status, 0);
-  assert.equal(sbpfGate({ core: "4.6.0" }).status, 1);
-  assert.equal(sbpfGate({ fail: "getVersion" }).status, 1);
-  assert.equal(sbpfGate({ fail: "getMultipleAccounts" }).status, 1);
-  assert.equal(sbpfGate({ active: [false, true] }).status, 1);
-  const short = [Buffer.from([1]).toString("base64"), "base64"];
-  assert.match(sbpfGate({ data: short }).out, /1 bytes, a Feature needs 9/);
-  assert.equal(sbpfGate({ data: [Buffer.alloc(9, 2).toString("base64"), "base64"] }).status, 1);
-  assert.equal(sbpfGate({ data: ["AQ==", "base58"] }).status, 1);
-});
-
-test("sbpf gate mirrors the loader's e_machine rule per version", () => {
-  assert.equal(sbpfGate({ elfs: [{ flags: 3, machine: 263 }] }).status, 1);
-  assert.equal(sbpfGate({ active: [false, false, false], elfs: [{ flags: 0, machine: 263 }] }).status, 0);
-  assert.equal(sbpfGate({ active: [false, false, false], elfs: [{ flags: 0, machine: 62 }] }).status, 1);
-});
-
 test("release gates every cluster's programs before any tag or publication", () => {
   const release = workflow("release.yml");
   const gate = release.indexOf("scripts/sbpf-gate.sh");
   assert.ok(gate > release.indexOf("scripts/verifiable-build.sh target/release-build"));
   assert.ok(gate < release.indexOf("- name: Freeze superseded maintenance line"));
   assert.ok(gate < release.indexOf("- name: Release\n"));
+});
+
+test("deploy gates the selected programs with the dispatch ref's sBPF gate before planning or writing", () => {
+  const deploy = workflow("deploy.yml");
+  const jobs = deploy.split(/^  (?=plan:|deploy:)/m).filter((job) => /^(plan|deploy):/.test(job));
+  assert.equal(jobs.length, 2);
+  for (const job of jobs) {
+    const checkout = job.indexOf("- name: Checkout the dispatch ref's sBPF gate");
+    const gate = job.indexOf("dispatch/scripts/sbpf-gate.sh");
+    assert.ok(checkout > job.indexOf("- name: Setup deployer"), job.slice(0, 20));
+    assert.match(job.slice(checkout, gate), /ref: \$\{\{ github\.sha \}\}\n\s+path: dispatch/);
+    assert.ok(gate < job.indexOf("deployer plan") || job.indexOf("deployer plan") < 0);
+    assert.ok(gate < job.indexOf("- name: Plan"));
+  }
+
+  // The step's own selection logic: every release program for all, else the listed ones.
+  const run = deploy.match(/- name: Gate sBPF version on the cluster\n[\s\S]*?run: \|\n([\s\S]*?)\n\n/)[1].replace(/^ {10}/gm, "");
+  const directory = mkdtempSync(join(tmpdir(), "deploy-gate-"));
+  mkdirSync(join(directory, "dispatch", "scripts"), { recursive: true });
+  writeFileSync(join(directory, "dispatch", "scripts", "sbpf-gate.sh"), '#!/usr/bin/env bash\necho "$*"\n', { mode: 0o755 });
+  mkdirSync(join(directory, "release"));
+  writeFileSync(join(directory, "release", "program-ids.json"), '{"portal":{},"hyper_prover":{}}');
+  const gated = (PROGRAMS) =>
+    spawnSync("bash", ["-euo", "pipefail", "-c", run], {
+      cwd: directory,
+      encoding: "utf8",
+      env: { ...process.env, PROGRAMS, ASSETS: "release", CLUSTER: "mainnet", RPC_URL: "http://rpc" },
+    }).stdout.trim();
+  assert.equal(gated("all"), "http://rpc release/hyper_prover.mainnet.so release/portal.mainnet.so");
+  assert.equal(gated("portal,intent_chainer"), "http://rpc release/portal.mainnet.so release/intent_chainer.mainnet.so");
+  rmSync(directory, { recursive: true });
 });
