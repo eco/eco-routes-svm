@@ -748,13 +748,28 @@ test("deploy gates the selected programs with the dispatch ref's sBPF gate befor
   writeFileSync(join(directory, "dispatch", "scripts", "sbpf-gate.sh"), '#!/usr/bin/env bash\necho "$*"\n', { mode: 0o755 });
   mkdirSync(join(directory, "release"));
   writeFileSync(join(directory, "release", "program-ids.json"), '{"portal":{},"hyper_prover":{}}');
+  for (const program of ["portal", "hyper_prover", "intent_chainer"]) {
+    writeFileSync(join(directory, "release", `${program}.mainnet.so`), sbpfElf(3));
+  }
   const gated = (PROGRAMS) =>
     spawnSync("bash", ["-euo", "pipefail", "-c", run], {
       cwd: directory,
       encoding: "utf8",
       env: { ...process.env, PROGRAMS, ASSETS: "release", CLUSTER: "mainnet", RPC_URL: "http://rpc" },
-    }).stdout.trim();
-  assert.equal(gated("all"), "http://rpc release/hyper_prover.mainnet.so release/portal.mainnet.so");
-  assert.equal(gated("portal,intent_chainer"), "http://rpc release/portal.mainnet.so release/intent_chainer.mainnet.so");
+    });
+  assert.equal(gated("all").stdout.trim(), "http://rpc release/hyper_prover.mainnet.so release/portal.mainnet.so");
+  assert.equal(
+    gated("portal,intent_chainer").stdout.trim(),
+    "http://rpc release/portal.mainnet.so release/intent_chainer.mainnet.so",
+  );
+  // An old tag's v0 asset, or a v3 one with the wrong e_machine, never reaches the live gate,
+  // even where the cluster's features would still admit it.
+  for (const binary of [sbpfElf(0), sbpfElf(3, 263), Buffer.from("not an elf")]) {
+    writeFileSync(join(directory, "release", "portal.mainnet.so"), binary);
+    const refused = gated("portal");
+    assert.notEqual(refused.status, 0);
+    assert.equal(refused.stdout, "");
+    assert.match(refused.stderr, /release\/portal\.mainnet\.so: not an sBPF v3 EM_BPF ELF/);
+  }
   rmSync(directory, { recursive: true });
 });
