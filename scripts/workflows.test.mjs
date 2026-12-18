@@ -692,8 +692,9 @@ test("finalize.yml and close.yml differ only in their operation", () => {
 // getMultipleAccounts with the three feature accounts in `active` order
 // [disable_sbpf_v0_execution, reenable_sbpf_v0_execution, disable_sbpf_v0_v1_v2_deployment]:
 // true is an activated feature, false a pending one, null a missing account.
-// `fail` makes the named RPC method answer with an error. Each ELF is `e_flags`.
-const sbpfGate = ({ core = "4.5.1", active = [false, false, true], fail, elfs = [3] }) => {
+// `fail` makes the named RPC method answer with an error. Each ELF is `e_flags`, or
+// `{ flags, machine }` (e_machine defaults to EM_BPF). `data` overrides every account's data.
+const sbpfGate = ({ core = "4.5.1", active = [false, false, true], fail, elfs = [3], data }) => {
   const script = fileURLToPath(new URL("./sbpf-gate.sh", import.meta.url));
   const bin = mkdtempSync(join(tmpdir(), "sbpf-gate-"));
   const account = (state) =>
@@ -701,7 +702,7 @@ const sbpfGate = ({ core = "4.5.1", active = [false, false, true], fail, elfs = 
       ? null
       : {
           owner: "Feature111111111111111111111111111111111111",
-          data: [Buffer.from(state ? [1, 7, 0, 0, 0, 0, 0, 0, 0] : [0]).toString("base64"), "base64"],
+          data: data ?? [Buffer.from(state ? [1, 7, 0, 0, 0, 0, 0, 0, 0] : [0, 0, 0, 0, 0, 0, 0, 0, 0]).toString("base64"), "base64"],
         };
   const answers = {
     getVersion: { result: { "solana-core": core } },
@@ -718,9 +719,11 @@ jq -c --arg m "$method" '.[$m] + {jsonrpc:"2.0",id:1}' "${join(bin, "answers.jso
 `,
     { mode: 0o755 },
   );
-  const programs = elfs.map((flags, i) => {
+  const programs = elfs.map((spec, i) => {
+    const { flags, machine = 247 } = typeof spec === "number" ? { flags: spec } : spec;
     const elf = Buffer.alloc(64);
     elf.write("\x7fELF", 0, "latin1");
+    elf.writeUInt16LE(machine, 18);
     elf.writeUInt32LE(flags, 48);
     const path = join(bin, `program_${i}.so`);
     writeFileSync(path, elf);
@@ -762,6 +765,16 @@ test("sbpf gate fails closed on an unmirrored cluster version or a failed lookup
   assert.equal(sbpfGate({ fail: "getVersion" }).status, 1);
   assert.equal(sbpfGate({ fail: "getMultipleAccounts" }).status, 1);
   assert.equal(sbpfGate({ active: [false, true] }).status, 1);
+  const short = [Buffer.from([1]).toString("base64"), "base64"];
+  assert.match(sbpfGate({ data: short }).out, /1 bytes, a Feature needs 9/);
+  assert.equal(sbpfGate({ data: [Buffer.alloc(9, 2).toString("base64"), "base64"] }).status, 1);
+  assert.equal(sbpfGate({ data: ["AQ==", "base58"] }).status, 1);
+});
+
+test("sbpf gate mirrors the loader's e_machine rule per version", () => {
+  assert.equal(sbpfGate({ elfs: [{ flags: 3, machine: 263 }] }).status, 1);
+  assert.equal(sbpfGate({ active: [false, false, false], elfs: [{ flags: 0, machine: 263 }] }).status, 0);
+  assert.equal(sbpfGate({ active: [false, false, false], elfs: [{ flags: 0, machine: 62 }] }).status, 1);
 });
 
 test("release gates every cluster's programs before any tag or publication", () => {
