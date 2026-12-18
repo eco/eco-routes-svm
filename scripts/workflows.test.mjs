@@ -582,6 +582,7 @@ esac`);
       if (accepted) assert.ok(output.includes(`Verification request sent with request id: ${job}`));
       const invoked = readFileSync(calls, "utf8");
       assert.equal(invoked.match(/^verify-from-repo /gm)?.length, 1);
+      assert.match(invoked, /^verify-from-repo .* --arch v3 /m, "deployed programs are sBPF v3 since SIMD-0500");
       assert.equal(invoked.match(/^remote submit-job /gm)?.length, 1);
       assert.equal(invoked.includes(`remote get-job --job-id ${job}`), polled);
       if (state === "InProgress") assert.equal(invoked.match(/^remote get-job /gm)?.length, 4);

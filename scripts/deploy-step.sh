@@ -213,9 +213,10 @@ verify() {
     local address output
     address=$(program_address "$program")
     echo "verifying ${program} ${address} at ${commit}"
-    # On a hash mismatch solana-verify uploads no record but still exits 0.
+    # On a hash mismatch solana-verify uploads no record but still exits 0. Since SIMD-0500 the
+    # loader deploys only sBPF v3, so every program this run deployed was built with --arch v3.
     output=$(solana-verify verify-from-repo -u "$RPC_URL" --program-id "$address" "$REPOSITORY_URL" \
-      --commit-hash "$commit" --library-name "$program" --base-image "$VERIFY_IMAGE" \
+      --commit-hash "$commit" --library-name "$program" --base-image "$VERIFY_IMAGE" --arch v3 \
       -k "$KEYPAIR" -y ${features[@]+"${features[@]}"} </dev/null)
     printf '%s\n' "$output"
     grep -qF 'Program hash matches' <<<"$output" || {
