@@ -86,7 +86,7 @@ jobs:
           mkdir -p dist target/idl
           # shellcheck disable=SC2086 # RELEASED_PROGRAMS is a word list
           for program in $RELEASED_PROGRAMS; do
-            solana-verify build --base-image "$VERIFY_IMAGE" --library-name "$program" ${features[@]+"${features[@]}"}
+            solana-verify build --base-image "$VERIFY_IMAGE" --library-name "$program" --arch v3 ${features[@]+"${features[@]}"}
             sudo chown -R "$(id -u):$(id -g)" target
             cp "target/deploy/${program}.so" "dist/${program}.${CLUSTER}.so"
             anchor idl build --program-name "${program//_/-}" --out "target/idl/${program}.json" ${features[@]+"${features[@]}"}

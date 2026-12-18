@@ -21,6 +21,14 @@ for (const name of ["VERIFY_IMAGE", "SOLANA_VERIFY_VERSION"]) {
 }
 
 const DEPLOY_WORKFLOWS = { "deploy.yml": 6, "finalize.yml": 2, "close.yml": 2 };
+// A minimal ELF header whose e_flags (offset 48) carry the sBPF version.
+const sbpfElf = (version) => {
+  const elf = Buffer.alloc(64);
+  elf.write("\x7fELF", 0, "latin1");
+  elf.writeUInt32LE(version, 48);
+
+  return elf;
+};
 const workflow = (name) => readFileSync(new URL(`../.github/workflows/${name}`, import.meta.url), "utf8");
 
 for (const [name, minimumTees] of Object.entries(DEPLOY_WORKFLOWS)) {
@@ -181,6 +189,7 @@ fi
 `, { mode: 0o755 });
   writeFileSync(join(bin, "deployer"), `#!/usr/bin/env bash\necho portal\n`, { mode: 0o755 });
   writeFileSync(join(bin, "program-ids.json"), '{"portal":{"address":"PortalAddress"}}');
+  writeFileSync(join(bin, "portal.devnet.so"), sbpfElf(3));
   writeFileSync(join(bin, "plan.json"), JSON.stringify({
     inputs: { compute_unit_price: price },
     selected: ["portal"],
@@ -257,7 +266,7 @@ test("release check requires assets only for selected programs and preserves the
   mkdirSync(join(directory, "programs", "intent-chainer", "src"), { recursive: true });
   writeFileSync(join(directory, "programs", "intent-chainer", "src", "lib.rs"), 'declare_id!("Chainer");');
   writeFileSync(join(directory, "intent_chainer.devnet.json"), '{"address":"Chainer"}');
-  writeFileSync(join(directory, "intent_chainer.devnet.so"), "binary");
+  writeFileSync(join(directory, "intent_chainer.devnet.so"), sbpfElf(3));
   const manifest = '{"intent_chainer":{"address":"Chainer"},"portal":{"address":"OldPortal"}}';
   writeFileSync(join(directory, "program-ids.json"), manifest);
   const result = spawnSync("bash", [script, "check"], {
@@ -269,6 +278,82 @@ test("release check requires assets only for selected programs and preserves the
   assert.equal(result.stdout, "ok intent_chainer Chainer\n");
   assert.equal(readFileSync(join(directory, "program-ids.json"), "utf8"), manifest);
   rmSync(directory, { recursive: true });
+});
+
+test("check and deploy refuse a program that is not sBPF v3 before any write", () => {
+  const script = fileURLToPath(new URL("./deploy-step.sh", import.meta.url));
+  for (const binary of [sbpfElf(0), sbpfElf(2), Buffer.from("not an elf")]) {
+    const directory = mkdtempSync(join(tmpdir(), "sbpf-v3-"));
+    const calls = join(directory, "calls");
+    mkdirSync(join(directory, "programs", "portal", "src"), { recursive: true });
+    writeFileSync(join(directory, "programs", "portal", "src", "lib.rs"), 'declare_id!("Portal");');
+    writeFileSync(join(directory, "portal.mainnet.json"), '{"address":"Portal"}');
+    writeFileSync(join(directory, "portal.mainnet.so"), binary);
+    writeFileSync(join(directory, "program-ids.json"), '{"portal":{"address":"Portal"}}');
+    writeFileSync(join(directory, "plan.json"), '{"inputs":{"compute_unit_price":0},"selected":["portal"]}');
+    writeFileSync(join(directory, "deployer"), "#!/usr/bin/env bash\necho portal\n", { mode: 0o755 });
+    writeFileSync(join(directory, "solana"), `#!/usr/bin/env bash\necho "solana $*" >> "${calls}"\n`, { mode: 0o755 });
+    const env = {
+      ...process.env,
+      PATH: `${directory}:${process.env.PATH}`,
+      ASSETS: directory,
+      CLUSTER: "mainnet",
+      PLAN: join(directory, "plan.json"),
+      KEYPAIR: "deployer.json",
+      RPC_URL: "http://rpc",
+    };
+
+    const checked = spawnSync("bash", [script, "check"], { cwd: directory, encoding: "utf8", env });
+    const deployed = spawnSync("bash", [script, "deploy"], { cwd: directory, encoding: "utf8", env });
+
+    assert.notEqual(checked.status, 0);
+    assert.match(checked.stderr, /portal\.mainnet\.so: not an sBPF v3 ELF/);
+    assert.notEqual(deployed.status, 0);
+    assert.match(deployed.stderr, /portal\.mainnet\.so: not an sBPF v3 ELF/);
+    assert.doesNotMatch(readFileSync(calls, "utf8"), /program deploy/);
+    rmSync(directory, { recursive: true });
+  }
+});
+
+// Runs scripts/verifiable-build.sh with a stub `solana-verify` that writes ELFs of `version`.
+const verifiableBuild = (version) => {
+  const script = fileURLToPath(new URL("./verifiable-build.sh", import.meta.url));
+  const directory = mkdtempSync(join(tmpdir(), "verifiable-build-"));
+  const calls = join(directory, "calls");
+  const elf = join(directory, "elf");
+  writeFileSync(elf, sbpfElf(version));
+  writeFileSync(join(directory, "solana-verify"), `#!/usr/bin/env bash
+echo "solana-verify $*" >> "${calls}"
+while [ "$1" != --library-name ]; do shift; done
+mkdir -p target/deploy && cp "${elf}" "target/deploy/$2.so"
+`, { mode: 0o755 });
+  const result = spawnSync("bash", [script, "out", "portal", "hyper_prover"], {
+    cwd: directory,
+    encoding: "utf8",
+    env: { ...process.env, PATH: `${directory}:${process.env.PATH}`, VERIFY_IMAGE: "image" },
+  });
+  const invoked = readFileSync(calls, "utf8").trim().split("\n");
+  rmSync(directory, { recursive: true });
+
+  return { ...result, invoked };
+};
+
+test("the release build compiles every program for sBPF v3 and refuses any other output", () => {
+  const built = verifiableBuild(3);
+  const v0 = verifiableBuild(0);
+
+  assert.equal(built.status, 0, built.stderr);
+  assert.equal(built.invoked.length, 4);
+  built.invoked.forEach((call) => assert.match(call, /^solana-verify build .* --arch v3( |$)/));
+  assert.notEqual(v0.status, 0);
+  assert.match(v0.stderr, /portal \(mainnet\): built sBPF e_flags 0, want 3/);
+});
+
+test("reproduce builds with --arch v3, as release and verify do", () => {
+  const builds = workflow("reproduce.yml").match(/solana-verify build [^\n]*/g);
+
+  assert.ok(builds?.length);
+  builds.forEach((line) => assert.match(line, / --arch v3 /));
 });
 
 test("selected deploys use fresh explicit buffers and clean only those buffers after a failed upload", () => {
@@ -289,6 +374,7 @@ if [ "$2" = deploy ]; then
 fi`);
   writeFileSync(join(directory, "program-ids.json"), '{"intent_chainer":{"address":"Chainer"},"portal":{"address":"OldPortal"}}');
   writeFileSync(join(directory, "deployment-policy.json"), '{"nondeployable_programs":["portal"]}');
+  writeFileSync(join(directory, "intent_chainer.mainnet.so"), sbpfElf(3));
   writeFileSync(join(directory, "plan.json"), '{"inputs":{"compute_unit_price":0},"selected":["intent_chainer"],"release":{"programs":{"intent_chainer":{},"portal":{}}}}');
   const env = {
     ...process.env,

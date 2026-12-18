@@ -24,6 +24,17 @@ redact() {
   done | sed -u -E "s#(https?|wss?)://[^[:space:]()\\\\\"'<>]*#<redacted-url>#g"
 }
 
+# Since SIMD-0500 the loader deploys only sBPF v3: an ELF whose e_flags (offset 48, u32 LE) is
+# not 3 would fail on chain after paying for its buffer, so refuse it before any write.
+require_sbpf_v3() {
+  local flags
+  flags=$(od -An -tu4 -j48 -N4 "$1" 2>/dev/null | tr -d ' ' || true)
+  [ "$(head -c4 "$1" | od -An -c | tr -d ' ')" = '177ELF' ] && [ "$flags" = 3 ] || {
+    echo "$1: not an sBPF v3 ELF (e_flags ${flags:-unreadable})" >&2
+    return 1
+  }
+}
+
 program_address() {
   jq -er --arg program "$1" '.[$program].address' "${ASSETS}/program-ids.json"
 }
@@ -43,6 +54,7 @@ check() {
     grep -qF "declare_id!(\"${address}\")" "$lib" || { echo "${lib}: declare_id! is not ${address}" >&2; return 1; }
     test "$(jq -r .address "$idl")" = "$address" || { echo "${idl}: address is not ${address}" >&2; return 1; }
     test -f "${ASSETS}/${program}.${CLUSTER}.so" || { echo "missing ${program}.${CLUSTER}.so" >&2; return 1; }
+    require_sbpf_v3 "${ASSETS}/${program}.${CLUSTER}.so"
     echo "ok ${program} ${address}"
   done
 }
@@ -122,6 +134,7 @@ deploy() {
       printf '%s %s\n' "$program" "$buffer_address" >> "$(dirname "$PLAN")/buffers.txt"
       buffer_flags=(--buffer "$buffer")
     fi
+    require_sbpf_v3 "${ASSETS}/${program}.${CLUSTER}.so"
     echo "deploying ${program} $(program_address "$program")"
     deploy_program -u "$RPC_URL" -k "$KEYPAIR" --upgrade-authority "$KEYPAIR" \
       --program-id "${KEYS_DIR:-target/keys}/${program}-keypair.json" \

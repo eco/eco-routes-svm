@@ -202,9 +202,9 @@ test("every program crate is released or explicitly localnet-only, and the fixtu
   assert.deepEqual(PROGRAMS.toSorted(), releasedPrograms());
 });
 
-// Built for sBPF v3, which only platform-tools v1.53 and later can target: since SIMD-0500 the
-// loader deploys nothing older. Every other released program shares the one compiler pin.
-const SBPF_V3_PROGRAMS = { aggregator_prover: "v1.53", layerzero_prover: "v1.53" };
+// Every released program is built for sBPF v3 (SIMD-0500), which only platform-tools v1.53 and
+// later can target, so they all share that one compiler pin.
+const SBPF_V3_TOOLS = "v1.53";
 
 test("released programs are registered on both clusters, define the mainnet feature and share one compiler pin", () => {
   const released = releasedPrograms();
@@ -233,11 +233,7 @@ test("released programs are registered on both clusters, define the mainnet feat
 
     return [program, match[1]];
   });
-  toolsVersions
-    .filter(([program]) => Object.hasOwn(SBPF_V3_PROGRAMS, program))
-    .forEach(([program, version]) => assert.equal(version, SBPF_V3_PROGRAMS[program], program));
-  const shared = toolsVersions.filter(([program]) => !Object.hasOwn(SBPF_V3_PROGRAMS, program));
-  assert.deepEqual([...new Set(shared.map(([, version]) => version))], [shared[0][1]]);
+  toolsVersions.forEach(([program, version]) => assert.equal(version, SBPF_V3_TOOLS, program));
 });
 
 test("seeds are pinned", () => {
