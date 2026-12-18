@@ -21,10 +21,12 @@ for (const name of ["VERIFY_IMAGE", "SOLANA_VERIFY_VERSION"]) {
 }
 
 const DEPLOY_WORKFLOWS = { "deploy.yml": 6, "finalize.yml": 2, "close.yml": 2 };
-// A minimal ELF header whose e_flags (offset 48) carry the sBPF version.
-const sbpfElf = (version) => {
+// A minimal ELF header whose e_flags (offset 48) carry the sBPF version; e_machine
+// (offset 18) defaults to EM_BPF.
+const sbpfElf = (version, machine = 247) => {
   const elf = Buffer.alloc(64);
   elf.write("\x7fELF", 0, "latin1");
+  elf.writeUInt16LE(machine, 18);
   elf.writeUInt32LE(version, 48);
 
   return elf;
@@ -282,7 +284,7 @@ test("release check requires assets only for selected programs and preserves the
 
 test("check and deploy refuse a program that is not sBPF v3 before any write", () => {
   const script = fileURLToPath(new URL("./deploy-step.sh", import.meta.url));
-  for (const binary of [sbpfElf(0), sbpfElf(2), Buffer.from("not an elf")]) {
+  for (const binary of [sbpfElf(0), sbpfElf(2), sbpfElf(3, 263), Buffer.from("not an elf")]) {
     const directory = mkdtempSync(join(tmpdir(), "sbpf-v3-"));
     const calls = join(directory, "calls");
     mkdirSync(join(directory, "programs", "portal", "src"), { recursive: true });
@@ -307,21 +309,22 @@ test("check and deploy refuse a program that is not sBPF v3 before any write", (
     const deployed = spawnSync("bash", [script, "deploy"], { cwd: directory, encoding: "utf8", env });
 
     assert.notEqual(checked.status, 0);
-    assert.match(checked.stderr, /portal\.mainnet\.so: not an sBPF v3 ELF/);
+    assert.match(checked.stderr, /portal\.mainnet\.so: not an sBPF v3 EM_BPF ELF/);
     assert.notEqual(deployed.status, 0);
-    assert.match(deployed.stderr, /portal\.mainnet\.so: not an sBPF v3 ELF/);
+    assert.match(deployed.stderr, /portal\.mainnet\.so: not an sBPF v3 EM_BPF ELF/);
     assert.doesNotMatch(readFileSync(calls, "utf8"), /program deploy/);
     rmSync(directory, { recursive: true });
   }
 });
 
-// Runs scripts/verifiable-build.sh with a stub `solana-verify` that writes ELFs of `version`.
-const verifiableBuild = (version) => {
+// Runs scripts/verifiable-build.sh with a stub `solana-verify` that writes ELFs of `version`
+// and `machine`.
+const verifiableBuild = (version, machine) => {
   const script = fileURLToPath(new URL("./verifiable-build.sh", import.meta.url));
   const directory = mkdtempSync(join(tmpdir(), "verifiable-build-"));
   const calls = join(directory, "calls");
   const elf = join(directory, "elf");
-  writeFileSync(elf, sbpfElf(version));
+  writeFileSync(elf, sbpfElf(version, machine));
   writeFileSync(join(directory, "solana-verify"), `#!/usr/bin/env bash
 echo "solana-verify $*" >> "${calls}"
 while [ "$1" != --library-name ]; do shift; done
@@ -347,6 +350,9 @@ test("the release build compiles every program for sBPF v3 and refuses any other
   built.invoked.forEach((call) => assert.match(call, /^solana-verify build .* --arch v3( |$)/));
   assert.notEqual(v0.status, 0);
   assert.match(v0.stderr, /portal \(mainnet\): built sBPF e_flags 0, want 3/);
+  const sbpfMachine = verifiableBuild(3, 263);
+  assert.notEqual(sbpfMachine.status, 0);
+  assert.match(sbpfMachine.stderr, /portal \(mainnet\): built e_machine 263, want 247/);
 });
 
 test("reproduce builds with --arch v3, as release and verify do", () => {

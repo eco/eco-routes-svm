@@ -24,5 +24,7 @@ for cluster in mainnet devnet; do
     cp "target/deploy/${program}.so" "${out_dir}/${cluster}/${program}.so"
     flags=$(od -An -tu4 -j48 -N4 "${out_dir}/${cluster}/${program}.so" | tr -d ' ')
     [ "$flags" = 3 ] || { echo "${program} (${cluster}): built sBPF e_flags ${flags}, want 3 (v3)" >&2; exit 1; }
+    machine=$(od -An -tu2 -j18 -N2 "${out_dir}/${cluster}/${program}.so" | tr -d ' ')
+    [ "$machine" = 247 ] || { echo "${program} (${cluster}): built e_machine ${machine}, want 247 (EM_BPF)" >&2; exit 1; }
   done
 done

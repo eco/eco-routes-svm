@@ -26,11 +26,14 @@ redact() {
 
 # Since SIMD-0500 the loader deploys only sBPF v3: an ELF whose e_flags (offset 48, u32 LE) is
 # not 3 would fail on chain after paying for its buffer, so refuse it before any write.
+# The loader's strict parser for sBPF v3 also requires e_machine EM_BPF (solana-sbpf 0.27.0
+# src/elf.rs:517), the same rule scripts/sbpf-gate.sh applies at release.
 require_sbpf_v3() {
-  local flags
+  local flags machine
   flags=$(od -An -tu4 -j48 -N4 "$1" 2>/dev/null | tr -d ' ' || true)
-  [ "$(head -c4 "$1" | od -An -c | tr -d ' ')" = '177ELF' ] && [ "$flags" = 3 ] || {
-    echo "$1: not an sBPF v3 ELF (e_flags ${flags:-unreadable})" >&2
+  machine=$(od -An -tu2 -j18 -N2 "$1" 2>/dev/null | tr -d ' ' || true)
+  [ "$(head -c4 "$1" | od -An -c | tr -d ' ')" = '177ELF' ] && [ "$flags" = 3 ] && [ "$machine" = 247 ] || {
+    echo "$1: not an sBPF v3 EM_BPF ELF (e_flags ${flags:-unreadable}, e_machine ${machine:-unreadable})" >&2
     return 1
   }
 }
