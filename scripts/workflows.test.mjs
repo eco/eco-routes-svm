@@ -687,3 +687,87 @@ test("finalize.yml and close.yml differ only in their operation", () => {
 
   assert.equal(steps("close.yml", "close", "Close"), steps("finalize.yml", "finalize", "Finalize"));
 });
+
+// Runs `sbpf-gate.sh` against a stub `curl` answering getVersion with `core` and
+// getMultipleAccounts with the three feature accounts in `active` order
+// [disable_sbpf_v0_execution, reenable_sbpf_v0_execution, disable_sbpf_v0_v1_v2_deployment]:
+// true is an activated feature, false a pending one, null a missing account.
+// `fail` makes the named RPC method answer with an error. Each ELF is `e_flags`.
+const sbpfGate = ({ core = "4.5.1", active = [false, false, true], fail, elfs = [3] }) => {
+  const script = fileURLToPath(new URL("./sbpf-gate.sh", import.meta.url));
+  const bin = mkdtempSync(join(tmpdir(), "sbpf-gate-"));
+  const account = (state) =>
+    state === null
+      ? null
+      : {
+          owner: "Feature111111111111111111111111111111111111",
+          data: [Buffer.from(state ? [1, 7, 0, 0, 0, 0, 0, 0, 0] : [0]).toString("base64"), "base64"],
+        };
+  const answers = {
+    getVersion: { result: { "solana-core": core } },
+    getMultipleAccounts: { result: { context: { slot: 1 }, value: active.map(account) } },
+  };
+  if (fail) answers[fail] = { error: { code: -32000, message: "boom" } };
+  writeFileSync(join(bin, "answers.json"), JSON.stringify(answers));
+  writeFileSync(
+    join(bin, "curl"),
+    `#!/usr/bin/env bash
+body=""; while [ $# -gt 0 ]; do [ "$1" = -d ] && body=$2; shift; done
+method=$(jq -r .method <<<"$body")
+jq -c --arg m "$method" '.[$m] + {jsonrpc:"2.0",id:1}' "${join(bin, "answers.json")}"
+`,
+    { mode: 0o755 },
+  );
+  const programs = elfs.map((flags, i) => {
+    const elf = Buffer.alloc(64);
+    elf.write("\x7fELF", 0, "latin1");
+    elf.writeUInt32LE(flags, 48);
+    const path = join(bin, `program_${i}.so`);
+    writeFileSync(path, elf);
+    return path;
+  });
+  const { status, stdout, stderr } = spawnSync("bash", [script, "http://rpc", ...programs], {
+    encoding: "utf8",
+    env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+  });
+  rmSync(bin, { recursive: true, force: true });
+  return { status, out: stdout + stderr };
+};
+
+test("sbpf gate accepts v3 where the loader refuses v0, v1 and v2 deployment", () => {
+  const { status, out } = sbpfGate({ elfs: [3, 3] });
+  assert.equal(status, 0, out);
+  assert.match(out, /deploys sBPF v3\.\.v3/);
+});
+
+test("sbpf gate refuses v0, v1, v2, v4 and Reserved under disable_sbpf_v0_v1_v2_deployment", () => {
+  for (const flags of [0, 1, 2, 4, 5]) {
+    const { status, out } = sbpfGate({ elfs: [3, flags] });
+    assert.equal(status, 1, `e_flags ${flags}: ${out}`);
+    assert.match(out, /program_1\.so/);
+  }
+});
+
+test("sbpf gate follows the loader's v0 execution features when deployment is open", () => {
+  assert.equal(sbpfGate({ active: [false, false, false], elfs: [0, 3] }).status, 0);
+  assert.equal(sbpfGate({ active: [null, null, null], elfs: [0] }).status, 0);
+  assert.equal(sbpfGate({ active: [true, false, false], elfs: [0] }).status, 1);
+  assert.equal(sbpfGate({ active: [true, true, false], elfs: [0] }).status, 0);
+});
+
+test("sbpf gate fails closed on an unmirrored cluster version or a failed lookup", () => {
+  assert.match(sbpfGate({ core: "4.6.0" }).out, /covers only: 4\.5\.0 4\.5\.1/);
+  assert.equal(sbpfGate({ core: "4.5.0" }).status, 0);
+  assert.equal(sbpfGate({ core: "4.6.0" }).status, 1);
+  assert.equal(sbpfGate({ fail: "getVersion" }).status, 1);
+  assert.equal(sbpfGate({ fail: "getMultipleAccounts" }).status, 1);
+  assert.equal(sbpfGate({ active: [false, true] }).status, 1);
+});
+
+test("release gates every cluster's programs before any tag or publication", () => {
+  const release = workflow("release.yml");
+  const gate = release.indexOf("scripts/sbpf-gate.sh");
+  assert.ok(gate > release.indexOf("scripts/verifiable-build.sh target/release-build"));
+  assert.ok(gate < release.indexOf("- name: Freeze superseded maintenance line"));
+  assert.ok(gate < release.indexOf("- name: Release\n"));
+});
